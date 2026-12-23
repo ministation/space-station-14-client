@@ -19,6 +19,20 @@ public struct Color
         B = b;
         A = a;
     }
+
+    // Same math as Robust.Shared.Maths.Color.FromSrgb: the GPU light shader gets
+    // Color.FromSrgb(component.Color), so the CPU lightmap must match it.
+    public static Color FromSrgb(Color srgb)
+    {
+        return new Color(ToLinear(srgb.R), ToLinear(srgb.G), ToLinear(srgb.B), srgb.A);
+    }
+
+    private static float ToLinear(float c)
+    {
+        if (c <= 0.04045f)
+            return c / 12.92f;
+        return System.MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+    }
 }
 
 public struct Rgba32 : System.IEquatable<Rgba32>

@@ -280,16 +280,20 @@ index 8e2707a..b72b97e 100644
  
 diff --git a/Resources/Shaders/Internal/mobile-lightmap.swsl b/Resources/Shaders/Internal/mobile-lightmap.swsl
 new file mode 100644
-index 0000000..c5d377a
+index 0000000..890b8d4
 --- /dev/null
 +++ b/Resources/Shaders/Internal/mobile-lightmap.swsl
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,64 @@
 +// Android mobile lighting: one additive quad with the CPU-built lightmap,
 +// replaces the per-light shadow map quads. See Clyde.MobileLighting.cs.
++// RGB is linear light, alpha marks solid wall cells: walls sample their own flat
++// cell (already bled by the CPU), open cells interpolate only open neighbours, so
++// light never filters across a wall into the floor behind it.
 +preset raw;
 +
 +uniform highp vec2 lightmapMin;
 +uniform highp vec2 lightmapInvSize;
++uniform highp vec2 lightmapGrid;
 +
 +varying highp vec2 worldPosition;
 +
@@ -302,10 +306,47 @@ index 0000000..c5d377a
 +    VERTEX = transformed.xy;
 +}
 +
++highp vec4 mobileLightmapSample(highp vec2 cell)
++{
++    highp vec2 clamped = clamp(cell, vec2(0.0), lightmapGrid - vec2(1.0));
++    return zTexture((clamped + vec2(0.5)) / lightmapGrid);
++}
++
 +void fragment()
 +{
-+    highp vec4 light = zTexture((worldPosition - lightmapMin) * lightmapInvSize);
-+    COLOR = vec4(light.rgb, 1.0);
++    highp vec2 gridPosition = (worldPosition - lightmapMin) * lightmapInvSize * lightmapGrid;
++    highp vec2 ownCell = clamp(floor(gridPosition), vec2(0.0), lightmapGrid - vec2(1.0));
++    highp vec4 own = mobileLightmapSample(ownCell);
++    if (own.a > 0.5)
++    {
++        COLOR = vec4(own.rgb, 1.0);
++    }
++    else
++    {
++        highp vec2 cellPosition = gridPosition - vec2(0.5);
++        highp vec2 base = floor(cellPosition);
++        highp vec2 frac = cellPosition - base;
++
++        highp vec4 c00 = mobileLightmapSample(base);
++        highp vec4 c10 = mobileLightmapSample(base + vec2(1.0, 0.0));
++        highp vec4 c01 = mobileLightmapSample(base + vec2(0.0, 1.0));
++        highp vec4 c11 = mobileLightmapSample(base + vec2(1.0, 1.0));
++
++        highp float w00 = (1.0 - frac.x) * (1.0 - frac.y);
++        highp float w10 = frac.x * (1.0 - frac.y);
++        highp float w01 = (1.0 - frac.x) * frac.y;
++        highp float w11 = frac.x * frac.y;
++
++        highp float weight = 0.0;
++        highp vec3 sum = vec3(0.0);
++        if (c00.a < 0.5) { sum += c00.rgb * w00; weight += w00; }
++        if (c10.a < 0.5) { sum += c10.rgb * w10; weight += w10; }
++        if (c01.a < 0.5) { sum += c01.rgb * w01; weight += w01; }
++        if (c11.a < 0.5) { sum += c11.rgb * w11; weight += w11; }
++
++        highp vec3 light = weight > 0.0001 ? sum / weight : own.rgb;
++        COLOR = vec4(light, 1.0);
++    }
 +}
 diff --git a/Resources/Shaders/Internal/shadow_cast_shared.swsl b/Resources/Shaders/Internal/shadow_cast_shared.swsl
 index 6ed529f..1918ef4 100644
@@ -636,19 +677,20 @@ index 5e94723..6fa6021 100644
  
          public static void StartLibrary(string[] args, GameControllerOptions options)
 diff --git a/Robust.Client/GameController/GameController.Input.cs b/Robust.Client/GameController/GameController.Input.cs
-index a6bc6a0..d651e69 100644
+index a6bc6a0..3a38dc3 100644
 --- a/Robust.Client/GameController/GameController.Input.cs
 +++ b/Robust.Client/GameController/GameController.Input.cs
-@@ -1,4 +1,8 @@
+@@ -1,4 +1,9 @@
 +using System;
 +using System.Numerics;
  using Robust.Client.Input;
 +using Robust.Client.UserInterface.CustomControls;
 +using Robust.Shared.Map;
++using Robust.Shared.Timing;
  
  namespace Robust.Client
  {
-@@ -49,5 +53,178 @@ namespace Robust.Client
+@@ -49,5 +54,243 @@ namespace Robust.Client
                  return;
              }
          }
@@ -673,6 +715,17 @@ index a6bc6a0..d651e69 100644
 +        private bool _touchLongPressFired;
 +        private bool _touchPressed;
 +        private Vector2 _touchMousePosition;
++
++        // Synthetic mouse press injected by touch. A tap or long press may be
++        // pressed and released inside one frame, but game systems read the mouse
++        // state on the next simulation tick; the release waits for one tick then.
++        private bool _touchInjectedHeld;
++        private bool _touchInjectedReleasePending;
++        private Mouse.Button _touchInjectedButton;
++        private Vector2 _touchInjectedPosition;
++        private GameTick _touchInjectedPressTick;
++        private TimeSpan _touchInjectedPressReal;
++        private const double TouchMouseReleaseFallbackSeconds = 0.5;
 +
 +        public void TouchFinger(TouchFingerEventArgs touchEvent)
 +        {
@@ -706,7 +759,10 @@ index a6bc6a0..d651e69 100644
 +                        break;
 +                    }
 +
-+                    StartTouchMouse(touchEvent.FingerId, touchEvent.Coordinates.Position, longPress: false);
++                    // World taps get the same long press as windows: holding still
++                    // opens the world context menu at the finger, moving turns it
++                    // into a drag.
++                    StartTouchMouse(touchEvent.FingerId, touchEvent.Coordinates.Position, longPress: true);
 +                    break;
 +
 +                case TouchFingerAction.Motion when _touchUiFinger == touchEvent.FingerId:
@@ -732,7 +788,7 @@ index a6bc6a0..d651e69 100644
 +                        // not hold the item while the verb menu opens.
 +                        _touchPressed = true;
 +                        _touchLongPressFinger = null;
-+                        _clyde.InjectMouseClick(_touchMousePosition, true);
++                        InjectTouchMouseDown(_touchMousePosition, Mouse.Button.Left);
 +                    }
 +
 +                    _touchMousePosition = position;
@@ -754,13 +810,13 @@ index a6bc6a0..d651e69 100644
 +                    if (_touchPressed)
 +                    {
 +                        _touchPressed = false;
-+                        _clyde.InjectMouseClick(_touchMousePosition, false);
++                        RequestTouchMouseUp();
 +                    }
 +                    else if (!_touchLongPressFired)
 +                    {
 +                        // A tap is one click: press and release at the same spot.
-+                        _clyde.InjectMouseClick(_touchMousePosition, true);
-+                        _clyde.InjectMouseClick(_touchMousePosition, false);
++                        InjectTouchMouseDown(_touchMousePosition, Mouse.Button.Left);
++                        RequestTouchMouseUp();
 +                    }
 +                    break;
 +
@@ -771,10 +827,58 @@ index a6bc6a0..d651e69 100644
 +                    if (_touchPressed)
 +                    {
 +                        _touchPressed = false;
-+                        _clyde.InjectMouseClick(_touchMousePosition, false);
++                        RequestTouchMouseUp();
 +                    }
 +                    break;
 +            }
++        }
++
++        private void InjectTouchMouseDown(Vector2 position, Mouse.Button button)
++        {
++            // Flush an older pending release first so the queue keeps press/release order.
++            if (_touchInjectedReleasePending)
++            {
++                _touchInjectedReleasePending = false;
++                _clyde.InjectMouseClick(_touchInjectedPosition, false, _touchInjectedButton);
++            }
++
++            _touchInjectedHeld = true;
++            _touchInjectedReleasePending = false;
++            _touchInjectedButton = button;
++            _touchInjectedPosition = position;
++            _touchInjectedPressTick = _gameTiming.CurTick;
++            _touchInjectedPressReal = _gameTiming.RealTime;
++            _clyde.InjectMouseClick(position, true, button);
++        }
++
++        private void RequestTouchMouseUp()
++        {
++            if (!_touchInjectedHeld)
++                return;
++
++            _touchInjectedHeld = false;
++            if (_gameTiming.CurTick == _touchInjectedPressTick &&
++                (_gameTiming.RealTime - _touchInjectedPressReal).TotalSeconds < TouchMouseReleaseFallbackSeconds)
++            {
++                _touchInjectedReleasePending = true;
++                return;
++            }
++
++            _touchInjectedReleasePending = false;
++            _clyde.InjectMouseClick(_touchInjectedPosition, false, _touchInjectedButton);
++        }
++
++        private void FlushPendingTouchMouseRelease()
++        {
++            if (!_touchInjectedReleasePending)
++                return;
++
++            if (_gameTiming.CurTick == _touchInjectedPressTick &&
++                (_gameTiming.RealTime - _touchInjectedPressReal).TotalSeconds < TouchMouseReleaseFallbackSeconds)
++                return;
++
++            _touchInjectedReleasePending = false;
++            _clyde.InjectMouseClick(_touchInjectedPosition, false, _touchInjectedButton);
 +        }
 +
 +        private void StartTouchMouse(long fingerId, Vector2 position, bool longPress)
@@ -789,6 +893,8 @@ index a6bc6a0..d651e69 100644
 +
 +        private void UpdateTouchLongPress(float deltaSeconds)
 +        {
++            FlushPendingTouchMouseRelease();
++
 +            if (_touchLongPressFinger == null ||
 +                _touchMouseFinger != _touchLongPressFinger ||
 +                _touchPressed)
@@ -803,9 +909,10 @@ index a6bc6a0..d651e69 100644
 +            _touchLongPressFinger = null;
 +            _touchLongPressFired = true;
 +
-+            // No left press was injected yet, so this right click only opens the menu.
-+            _clyde.InjectMouseClick(_touchMousePosition, true, Mouse.Button.Right);
-+            _clyde.InjectMouseClick(_touchMousePosition, false, Mouse.Button.Right);
++            // No left press was injected yet, so this right click only opens the
++            // menu (or heavy-attacks in combat mode, where the menu is suppressed).
++            InjectTouchMouseDown(_touchMousePosition, Mouse.Button.Right);
++            RequestTouchMouseUp();
 +        }
 +
 +        private bool TouchHitsWindow(ScreenCoordinates coordinates)
@@ -858,10 +965,10 @@ index 6079fa6..3e2161b 100644
  }
 diff --git a/Robust.Client/GameController/GameController.Perf.cs b/Robust.Client/GameController/GameController.Perf.cs
 new file mode 100644
-index 0000000..11b7219
+index 0000000..37ce8bf
 --- /dev/null
 +++ b/Robust.Client/GameController/GameController.Perf.cs
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,125 @@
 +using System;
 +using System.Diagnostics;
 +using Robust.Shared.Timing;
@@ -876,6 +983,7 @@ index 0000000..11b7219
 +internal sealed partial class GameController
 +{
 +    private double _perfFrameMs;
++    private double _perfMaxFrameMs;
 +    private double _perfTickMs;
 +    private double _perfUpdateMs;
 +    private double _perfRenderMs;
@@ -884,10 +992,13 @@ index 0000000..11b7219
 +    private int _perfGc2;
 +    private TimeSpan _perfGcPause;
 +    private bool _perfGcPauseSupported = true;
++    private long _perfAllocStart;
++    private bool _perfAllocSupported = true;
 +
 +    private void PerfReset()
 +    {
 +        _perfFrameMs = 0;
++        _perfMaxFrameMs = 0;
 +        _perfTickMs = 0;
 +        _perfUpdateMs = 0;
 +        _perfRenderMs = 0;
@@ -902,11 +1013,25 @@ index 0000000..11b7219
 +        {
 +            _perfGcPauseSupported = false;
 +        }
++        if (_perfAllocSupported)
++        {
++            try
++            {
++                _perfAllocStart = GC.GetTotalAllocatedBytes(false);
++            }
++            catch
++            {
++                _perfAllocSupported = false;
++            }
++        }
 +    }
 +
 +    private void PerfFrameEnd(in FrameEventArgs args)
 +    {
-+        _perfFrameMs += args.DeltaSeconds * 1000.0;
++        var deltaMs = args.DeltaSeconds * 1000.0;
++        _perfFrameMs += deltaMs;
++        if (deltaMs > _perfMaxFrameMs)
++            _perfMaxFrameMs = deltaMs;
 +        _perfFrames++;
 +        if (_perfFrames < 120)
 +            return;
@@ -927,6 +1052,21 @@ index 0000000..11b7219
 +            }
 +        }
 +
++        var allocPerFrame = 0L;
++        if (_perfAllocSupported)
++        {
++            try
++            {
++                var nowAlloc = GC.GetTotalAllocatedBytes(false);
++                allocPerFrame = (nowAlloc - _perfAllocStart) / frames;
++                _perfAllocStart = nowAlloc;
++            }
++            catch
++            {
++                _perfAllocSupported = false;
++            }
++        }
++
 +        var stats = _clyde.DebugStats;
 +        _logger.Info(
 +            "[Perf] frame=" + (_perfFrameMs / frames).ToString("F1") +
@@ -941,7 +1081,10 @@ index 0000000..11b7219
 +            " shadow=" + stats.ShadowLights +
 +            " occluders=" + stats.Occluders +
 +            " entities=" + stats.Entities +
-+            " frames=" + frames.ToString("F0"));
++            " frames=" + frames.ToString("F0") +
++            " maxframe=" + _perfMaxFrameMs.ToString("F1") +
++            "ms alloc=" + allocPerFrame +
++            "B");
 +
 +        PerfReset();
 +    }
@@ -1518,7 +1661,7 @@ index c3ca7a2..dd1e34d 100644
  
      /// <summary>
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.Events.cs b/Robust.Client/Graphics/Clyde/Clyde.Events.cs
-index 029d12c..a2f1957 100644
+index 029d12c..1b51286 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.Events.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.Events.cs
 @@ -1,14 +1,17 @@
@@ -1550,7 +1693,7 @@ index 029d12c..a2f1957 100644
              }
          }
  
-@@ -148,6 +154,62 @@ namespace Robust.Client.Graphics.Clyde
+@@ -148,6 +154,63 @@ namespace Robust.Client.Graphics.Clyde
              _eventDispatchQueue.Enqueue(new DEventTextEditing(ev));
          }
  
@@ -1564,6 +1707,7 @@ index 029d12c..a2f1957 100644
 +            newPos.X = Math.Clamp(newPos.X, 0f, window.FramebufferSize.X);
 +            newPos.Y = Math.Clamp(newPos.Y, 0f, window.FramebufferSize.Y);
 +            window.LastMousePos = newPos;
++            _currentHoveredWindow = window;
 +
 +            SendMouseMove(new MouseMoveEventArgs(delta, new ScreenCoordinates(newPos, window.Id)));
 +        }
@@ -1613,7 +1757,7 @@ index 029d12c..a2f1957 100644
          private void SendMouseMove(MouseMoveEventArgs ev)
          {
              _eventDispatchQueue.Enqueue(new DEventMouseMove(ev));
-@@ -163,9 +225,16 @@ namespace Robust.Client.Graphics.Clyde
+@@ -163,9 +226,16 @@ namespace Robust.Client.Graphics.Clyde
              _eventDispatchQueue.Enqueue(new DEventInputModeChanged());
          }
  
@@ -1839,7 +1983,7 @@ index 5880d94..ca0aef9 100644
                  {
                      _postShaderEventEntries.Clear();
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs b/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs
-index b640ebe..2400089 100644
+index b640ebe..103f863 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs
 @@ -40,7 +40,12 @@ namespace Robust.Client.Graphics.Clyde
@@ -1887,8 +2031,7 @@ index b640ebe..2400089 100644
              {
 -                if (_resourceCache.TryGetResource(path, out ShaderSourceResource? resource))
 +                try
-                 {
--                    return resource.ClydeHandle;
++                {
 +                    if (_resourceCache.TryGetResource(path, out ShaderSourceResource? resource))
 +                    {
 +                        var handle = resource.ClydeHandle;
@@ -1898,7 +2041,8 @@ index b640ebe..2400089 100644
 +                    System.Console.WriteLine($"[ClydeLighting] TryGetResource returned false for '{path}'");
 +                }
 +                catch (Exception ex)
-+                {
+                 {
+-                    return resource.ClydeHandle;
 +                    System.Console.WriteLine($"[ClydeLighting] Exception in LoadShaderHandle for '{path}': {ex}");
                  }
  
@@ -1951,22 +2095,25 @@ index b640ebe..2400089 100644
  
 -            UpdateOcclusionGeometry(mapId, expandedBounds, eye.Position.Position);
 +            // The mobile lightmap rasterizes occluders itself; the shared edge topology
-+            // is only needed for the eye FOV.
-+            if (!_mobileLightmap || eye.DrawFov)
++            // is only needed for the eye FOV and for the per-light fallback path.
++            if (!_mobileLightmap || _mobileLightmapLastFailed || eye.DrawFov)
 +                UpdateOcclusionGeometry(mapId, expandedBounds, eye.Position.Position);
  
              DrawFov(viewport, eye);
  
-@@ -385,6 +428,8 @@ namespace Robust.Client.Graphics.Clyde
+@@ -385,6 +428,11 @@ namespace Robust.Client.Graphics.Clyde
                  return;
              }
  
-+            if (!_mobileLightmap)
++            // Shadow maps are skipped in lightmap mode, but the per-light fallback still
++            // samples them: render them whenever the lightmap failed last frame (or the first
++            // mobile frame, see MobileLightmapChanged) so a fallback frame is not black.
++            if (!_mobileLightmap || _mobileLightmapLastFailed)
 +            {
              using (DebugGroup("Draw shadow depth"))
              using (_prof.Group("Draw shadow depth"))
              {
-@@ -411,6 +456,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -411,6 +459,7 @@ namespace Robust.Client.Graphics.Clyde
  
                  FinalizeDepthDraw();
              }
@@ -1974,12 +2121,15 @@ index b640ebe..2400089 100644
  
              IsStencilling = true;
  
-@@ -451,8 +497,27 @@ namespace Robust.Client.Graphics.Clyde
+@@ -451,14 +500,27 @@ namespace Robust.Client.Graphics.Clyde
  
              ApplyLightingFovToBuffer(viewport, eye);
  
 -            var lightShader = _loadedShaders[_enableSoftShadows ? _lightSoftShaderHandle : _lightHardShaderHandle]
 -                .Program;
+-            lightShader.Use();
+-
+-            SetupGlobalUniformsImmediate(lightShader, ShadowTexture);
 +            var targetHandle = _enableSoftShadows ? _lightSoftShaderHandle : _lightHardShaderHandle;
 +            if (targetHandle == default || !_loadedShaders.TryGetValue(targetHandle, out var loadedLight))
 +            {
@@ -1991,7 +2141,9 @@ index b640ebe..2400089 100644
 +                        _warnedLightShader = true;
 +                        System.Console.WriteLine($"[ClydeLighting] FAILED to find light shader! _enableSoftShadows={_enableSoftShadows}, softHandle={_lightSoftShaderHandle}, hardHandle={_lightHardShaderHandle}, loadedShadersCount={_loadedShaders.Count}");
 +                    }
-+
+ 
+-            SetTexture(TextureUnit.Texture1, ShadowTexture);
+-            lightShader.SetUniformTextureMaybe("shadowMap", TextureUnit.Texture1);
 +                    ResetBlendFunc();
 +                    IsStencilling = false;
 +                    BindRenderTargetFull(viewport.RenderTarget);
@@ -2001,17 +2153,17 @@ index b640ebe..2400089 100644
 +                }
 +            }
 +            var lightShader = loadedLight.Program;
-             lightShader.Use();
  
-             SetupGlobalUniformsImmediate(lightShader, ShadowTexture);
-@@ -468,6 +533,21 @@ namespace Robust.Client.Graphics.Clyde
+             GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.One);
+             CheckGlError();
+@@ -468,6 +530,34 @@ namespace Robust.Client.Graphics.Clyde
              GL.StencilOp(TKStencilOp.Keep, TKStencilOp.Keep, TKStencilOp.Keep);
              CheckGlError();
  
 +            var lightQuads = count;
++            var lightmapDrawn = false;
 +            if (_mobileLightmap)
 +            {
-+                var lightmapDrawn = false;
 +                using (_prof.Group("Draw mobile lightmap"))
 +                {
 +                    lightmapDrawn = DrawMobileLightmap(mapId, expandedBounds, count, eye.Position.Position);
@@ -2023,10 +2175,23 @@ index b640ebe..2400089 100644
 +                    lightQuads = 0;
 +            }
 +
++            // The mobile shader bounds its own program and texture, so the per-light
++            // shader state is set up only when the quads are actually drawn (also after
++            // a failed lightmap attempt, where the shader may have changed already).
++            if (!lightmapDrawn)
++            {
++                lightShader.Use();
++
++                SetupGlobalUniformsImmediate(lightShader, ShadowTexture);
++
++                SetTexture(TextureUnit.Texture1, ShadowTexture);
++                lightShader.SetUniformTextureMaybe("shadowMap", TextureUnit.Texture1);
++            }
++
              var lastRange = float.NaN;
              var lastPower = float.NaN;
              var lastColor = new Color(float.NaN, float.NaN, float.NaN, float.NaN);
-@@ -478,7 +558,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -478,7 +568,7 @@ namespace Robust.Client.Graphics.Clyde
  
              using (_prof.Group("Draw Lights"))
              {
@@ -2035,7 +2200,7 @@ index b640ebe..2400089 100644
                  {
                      ref var lightData = ref _lightsToRenderList[i];
                      var component = lightData.Light;
-@@ -568,14 +648,20 @@ namespace Robust.Client.Graphics.Clyde
+@@ -568,14 +658,20 @@ namespace Robust.Client.Graphics.Clyde
              if (_cfg.GetCVar(CVars.LightBlur))
                  BlurRenderTarget(viewport, viewport.LightRenderTarget, viewport.LightBlurTarget, eye, 14f);
  
@@ -2062,7 +2227,7 @@ index b640ebe..2400089 100644
              }
  
              BindRenderTargetFull(viewport.RenderTarget);
-@@ -599,7 +685,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -599,7 +695,7 @@ namespace Robust.Client.Graphics.Clyde
              ref var shadowCount = ref state.shadowCastingCount;
  
              // If there are too many lights, exit the query
@@ -2071,7 +2236,7 @@ index b640ebe..2400089 100644
                  return false;
  
              var (light, transform) = value;
-@@ -615,7 +701,9 @@ namespace Robust.Client.Graphics.Clyde
+@@ -615,7 +711,9 @@ namespace Robust.Client.Graphics.Clyde
              if (!circle.Intersects(state.worldAABB))
                  return true;
  
@@ -2082,7 +2247,7 @@ index b640ebe..2400089 100644
              {
                  // Shadow-casting lights embedded inside an occluder cannot work consistently.
                  // As such we just disable them! If you want light inside an occluder use non-shadow casting lights!
-@@ -660,6 +748,20 @@ namespace Robust.Client.Graphics.Clyde
+@@ -660,6 +758,20 @@ namespace Robust.Client.Graphics.Clyde
              }
          }
  
@@ -2103,7 +2268,7 @@ index b640ebe..2400089 100644
          private sealed class LightCapacityComparer : IComparer<LightRenderData>
          {
              public int Compare(LightRenderData x, LightRenderData y)
-@@ -678,6 +780,14 @@ namespace Robust.Client.Graphics.Clyde
+@@ -678,6 +790,14 @@ namespace Robust.Client.Graphics.Clyde
              }
          }
  
@@ -2118,7 +2283,7 @@ index b640ebe..2400089 100644
          private (int count, Box2 expandedBounds) GetLightsToRender(
              MapId map,
              in Box2Rotated worldBounds,
-@@ -694,7 +804,22 @@ namespace Robust.Client.Graphics.Clyde
+@@ -694,7 +814,22 @@ namespace Robust.Client.Graphics.Clyde
                  comp.Tree.QueryAabb(ref state, LightQuery, bounds);
              }
  
@@ -2142,7 +2307,7 @@ index b640ebe..2400089 100644
              {
                  // There are too many lights casting shadows to fit in the scene.
                  // This check must occur before occluder expansion, or else bad things happen.
-@@ -895,7 +1020,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -895,7 +1030,10 @@ namespace Robust.Client.Graphics.Clyde
              CalcScreenMatrices(viewport.Size, out var proj, out var view);
              SetProjViewBuffer(proj, view);
  
@@ -2154,7 +2319,7 @@ index b640ebe..2400089 100644
              shader.Use();
  
              SetupGlobalUniformsImmediate(shader, viewport.LightRenderTarget.Texture);
-@@ -956,7 +1084,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -956,7 +1094,10 @@ namespace Robust.Client.Graphics.Clyde
              CheckGlError();
              IsBlending = false;
  
@@ -2166,7 +2331,7 @@ index b640ebe..2400089 100644
              shader.Use();
  
              var tex = viewport.WallBleedIntermediateRenderTarget2.Texture;
-@@ -988,7 +1119,18 @@ namespace Robust.Client.Graphics.Clyde
+@@ -988,7 +1129,18 @@ namespace Robust.Client.Graphics.Clyde
  
              // Applies FOV to the final framebuffer.
  
@@ -2186,7 +2351,7 @@ index b640ebe..2400089 100644
              fovShader.Use();
  
              SetupGlobalUniformsImmediate(fovShader, FovTexture);
-@@ -1011,7 +1153,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1011,7 +1163,10 @@ namespace Robust.Client.Graphics.Clyde
          {
              // Applies FOV to the lighting framebuffer.
  
@@ -2198,7 +2363,7 @@ index b640ebe..2400089 100644
              fovShader.Use();
  
              SetupGlobalUniformsImmediate(fovShader, FovTexture);
-@@ -1583,6 +1728,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1583,6 +1738,7 @@ namespace Robust.Client.Graphics.Clyde
              _occluderRenderEntries.Clear();
              _occluderRenderVertices.Clear();
              _occluderRenderEdges.Clear();
@@ -2206,7 +2371,7 @@ index b640ebe..2400089 100644
              _occluderRenderSharedEdges.Clear();
  
              BuildFrameOccluderGeometry(map, expandedBounds, xforms);
-@@ -1704,46 +1850,58 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1704,46 +1860,58 @@ namespace Robust.Client.Graphics.Clyde
                              _occluderSharedBoundaryEdges,
                              _occluderBoundarySegments);
  
@@ -2297,7 +2462,7 @@ index b640ebe..2400089 100644
  
                  _occlusionMaskDataLength = imi;
  
-@@ -1946,6 +2104,14 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1946,6 +2114,14 @@ namespace Robust.Client.Graphics.Clyde
  
          private void MaxShadowcastingLightsChanged(int newValue)
          {
@@ -2312,7 +2477,7 @@ index b640ebe..2400089 100644
              _maxShadowcastingLights = newValue;
              DebugTools.Assert(_maxLights >= _maxShadowcastingLights);
  
-@@ -1958,8 +2124,8 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1958,8 +2134,8 @@ namespace Robust.Client.Graphics.Clyde
                  DeleteRenderTexture(_shadowRenderTarget.Handle);
              }
  
@@ -2323,7 +2488,7 @@ index b640ebe..2400089 100644
                  new RenderTargetFormatParameters(
                      _hasGLFloatFramebuffers ? RenderTargetColorFormat.RG32F : RenderTargetColorFormat.Rgba8, true),
                  new TextureSampleParameters { WrapMode = TextureWrapMode.Repeat, Filter = true },
-@@ -1973,13 +2139,20 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1973,13 +2149,20 @@ namespace Robust.Client.Graphics.Clyde
  
          private void MaxOccludersChanged(int value)
          {
@@ -2348,10 +2513,10 @@ index b640ebe..2400089 100644
      }
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
 new file mode 100644
-index 0000000..a95b98d
+index 0000000..1209745
 --- /dev/null
 +++ b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
-@@ -0,0 +1,767 @@
+@@ -0,0 +1,978 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Numerics;
@@ -2375,9 +2540,10 @@ index 0000000..a95b98d
 +    // whole world units: the station grid sits at a fractional world offset, so
 +    // world-aligned cells would cut every wall tile in two, mark the floor around it
 +    // solid and stop the light there. A cell is solid when an occluder covers part of
-+    // it, so the flood fill reaches the floor next to a wall and lights the wall itself.
-+    // Stock lighting fills the rest of the wall with light.wall_bleed, which Android
-+    // disables, so the CPU lightmap bleeds neighbouring light into those cells.
++    // it; the flood fill only lights open cells, and walls then take 0.55 of the lit
++    // floor next to them (relaxed into thick walls and corners), the same idea as
++    // light.wall_bleed which Android disables. The texture alpha marks solid cells so
++    // the shader keeps wall light out of the bilinear floor interpolation.
 +    //
 +    // shortcut: light masks (PointLightComponent.Mask) are ignored here, only a
 +    // handful of content lights use them. Upgrade when a masked light must look right.
@@ -2391,6 +2557,7 @@ index 0000000..a95b98d
 +        private int _mobileLightmapTextureHeight;
 +
 +        private bool _mobileLightmapWarned;
++        private bool _mobileLightmapLogged;
 +
 +        // Set when the last frame fell back to per-light quads: the wall bleed passes
 +        // run for it, because without them walls stay pitch black.
@@ -2475,7 +2642,9 @@ index 0000000..a95b98d
 +                    Srgb = false,
 +                    SampleParameters = new TextureSampleParameters
 +                    {
-+                        Filter = true,
++                        // The shader fetches cell centres itself to mask wall cells out of
++                        // the bilinear floor interpolation, so keep the texels exact.
++                        Filter = false,
 +                        WrapMode = TextureWrapMode.None,
 +                    },
 +                };
@@ -2503,16 +2672,26 @@ index 0000000..a95b98d
 +            shader.SetUniformMaybe("lightmapMin", _mobileLightmapMin);
 +            shader.SetUniformMaybe("lightmapInvSize",
 +                new Vector2(1f / (width * _mobileLightmapCell), 1f / (height * _mobileLightmapCell)));
++            shader.SetUniformMaybe("lightmapGrid", new Vector2(width, height));
 +
 +            var half = new Vector2(width * _mobileLightmapCell, height * _mobileLightmapCell) / 2f;
 +            var center = _mobileLightmapMin + half;
 +            _drawQuad(-half, half, Matrix3x2.CreateTranslation(center), shader);
++            if (!_mobileLightmapLogged)
++            {
++                _mobileLightmapLogged = true;
++                _clydeSawmill.Info($"Mobile lightmap active: {width}x{height} cells, align {align}");
++            }
++
 +            return true;
 +        }
 +
 +        private void MobileLightmapChanged(bool value)
 +        {
 +            _mobileLightmap = value;
++            // Assume the first mobile frame fails until it actually drew: that keeps the
++            // per-light fallback from sampling a stale shadow map if it has to take over.
++            _mobileLightmapLastFailed = value;
 +            // The grid arrays and texture are recreated on demand by the next frame.
 +            _mobileLightmapTexture?.Dispose();
 +            _mobileLightmapTexture = null;
@@ -2581,6 +2760,7 @@ index 0000000..a95b98d
 +        private int[] _mobileLightmapSeen = Array.Empty<int>();
 +        private bool[] _mobileLightmapSolid = Array.Empty<bool>();
 +        private float[] _mobileLightmapBleed = Array.Empty<float>();
++        private bool[] _mobileLightmapWallResolved = Array.Empty<bool>();
 +        // Flood fill queue of (x, y) pairs, so cells never need a division to find their column.
 +        private int[] _mobileLightmapQueue = Array.Empty<int>();
 +        // Squared distance from the current light to every column and row center.
@@ -2637,6 +2817,7 @@ index 0000000..a95b98d
 +            _mobileLightmapSolid = new bool[cells];
 +            _mobileLightmapQueue = new int[cells * 2];
 +            _mobileLightmapBleed = new float[cells * 3];
++            _mobileLightmapWallResolved = new bool[cells];
 +            _mobileLightmapStamp = 0;
 +        }
 +
@@ -2660,10 +2841,15 @@ index 0000000..a95b98d
 +            Array.Clear(_mobileLightmapSolid, 0, cells);
 +        }
 +
-+        // Light that reaches a wall cell is copied from the closest lit neighbours, the
-+        // same idea as light.wall_bleed. Reads come from the untouched accumulation
-+        // buffer, so light does not creep deeper into thick walls.
++        // Light that reaches a wall cell is copied from the lit floor next to it, the same
++        // idea as light.wall_bleed, at 0.55 of the floor brightness. BFS never writes walls
++        // itself, so walls are never as bright as the floor and never leak into the floor
++        // behind them through bilinear filtering (which masks solid cells out).
 +        private const float MobileLightmapWallBleed = 0.55f;
++
++        // Below half an 8-bit step the output rounds to black, so wall-to-wall steps from
++        // here on are invisible; stopping there keeps huge solid regions cheap.
++        private const float MobileLightmapWallBleedCutoff = 1f / 512f;
 +
 +        private void BleedMobileLightmap(int cells)
 +        {
@@ -2672,7 +2858,24 @@ index 0000000..a95b98d
 +            var accum = _mobileLightmapAccum;
 +            var solid = _mobileLightmapSolid;
 +            var bleed = _mobileLightmapBleed;
++            var resolved = _mobileLightmapWallResolved;
++            var seen = _mobileLightmapSeen;
++            var queue = _mobileLightmapQueue;
 +
++            _mobileLightmapStamp++;
++            if (_mobileLightmapStamp == int.MaxValue)
++            {
++                Array.Clear(seen, 0, seen.Length);
++                _mobileLightmapStamp = 1;
++            }
++
++            var stamp = _mobileLightmapStamp;
++            var head = 0;
++            var tail = 0;
++            var capacity = queue.Length;
++
++            // First pass: every wall cell takes 0.55 of its brightest open neighbour. A cell
++            // with visible open light is final: it is already at the wall bleed brightness.
 +            for (var y = 0; y < height; y++)
 +            {
 +                var minY = Math.Max(0, y - 1);
@@ -2684,6 +2887,7 @@ index 0000000..a95b98d
 +                    if (!solid[index])
 +                        continue;
 +
++                    var own = index * 3;
 +                    var minX = Math.Max(0, x - 1);
 +                    var maxX = Math.Min(width - 1, x + 1);
 +                    var red = 0f;
@@ -2696,7 +2900,7 @@ index 0000000..a95b98d
 +                        for (var nx = minX; nx <= maxX; nx++)
 +                        {
 +                            var neighbour = row + nx;
-+                            if (neighbour == index)
++                            if (neighbour == index || solid[neighbour])
 +                                continue;
 +
 +                            var baseIndex = neighbour * 3;
@@ -2709,10 +2913,129 @@ index 0000000..a95b98d
 +                        }
 +                    }
 +
-+                    var own = index * 3;
-+                    bleed[own] = MathF.Max(accum[own], red * MobileLightmapWallBleed);
-+                    bleed[own + 1] = MathF.Max(accum[own + 1], green * MobileLightmapWallBleed);
-+                    bleed[own + 2] = MathF.Max(accum[own + 2], blue * MobileLightmapWallBleed);
++                    bleed[own] = red * MobileLightmapWallBleed;
++                    bleed[own + 1] = green * MobileLightmapWallBleed;
++                    bleed[own + 2] = blue * MobileLightmapWallBleed;
++                    resolved[index] = bleed[own] > MobileLightmapWallBleedCutoff ||
++                                      bleed[own + 1] > MobileLightmapWallBleedCutoff ||
++                                      bleed[own + 2] > MobileLightmapWallBleedCutoff;
++                }
++            }
++
++            // Second pass: wall cells without visible open light (the second row of a thick
++            // wall, internal corners, a panel facing a dark room) are seeded from the lit wall
++            // next to them at 0.55, then relaxed wall to wall with the same decay until no cell
++            // gets brighter. Only those cells are visited, so ordinary one tile walls pay just
++            // one grid scan. Open cells are never written, so this cannot leak into the floor.
++            for (var index = 0; index < cells; index++)
++            {
++                if (!solid[index] || resolved[index])
++                    continue;
++
++                var y = index / width;
++                var x = index - y * width;
++                var minY = Math.Max(0, y - 1);
++                var maxY = Math.Min(height - 1, y + 1);
++                var minX = Math.Max(0, x - 1);
++                var maxX = Math.Min(width - 1, x + 1);
++                var red = 0f;
++                var green = 0f;
++                var blue = 0f;
++
++                for (var ny = minY; ny <= maxY; ny++)
++                {
++                    var row = ny * width;
++                    for (var nx = minX; nx <= maxX; nx++)
++                    {
++                        var neighbour = row + nx;
++                        if (neighbour == index || !solid[neighbour] || !resolved[neighbour])
++                            continue;
++
++                        var baseIndex = neighbour * 3;
++                        if (bleed[baseIndex] > red)
++                            red = bleed[baseIndex];
++                        if (bleed[baseIndex + 1] > green)
++                            green = bleed[baseIndex + 1];
++                        if (bleed[baseIndex + 2] > blue)
++                            blue = bleed[baseIndex + 2];
++                    }
++                }
++
++                red *= MobileLightmapWallBleed;
++                green *= MobileLightmapWallBleed;
++                blue *= MobileLightmapWallBleed;
++                if (red <= MobileLightmapWallBleedCutoff && green <= MobileLightmapWallBleedCutoff &&
++                    blue <= MobileLightmapWallBleedCutoff)
++                {
++                    continue;
++                }
++
++                var own = index * 3;
++                bleed[own] = red;
++                bleed[own + 1] = green;
++                bleed[own + 2] = blue;
++                seen[index] = stamp;
++                queue[tail++] = index;
++                if (tail == capacity)
++                    tail = 0;
++            }
++
++            while (head != tail)
++            {
++                var index = queue[head++];
++                if (head == capacity)
++                    head = 0;
++
++                seen[index] = 0;
++
++                var own = index * 3;
++                var red = bleed[own] * MobileLightmapWallBleed;
++                var green = bleed[own + 1] * MobileLightmapWallBleed;
++                var blue = bleed[own + 2] * MobileLightmapWallBleed;
++                if (red <= MobileLightmapWallBleedCutoff && green <= MobileLightmapWallBleedCutoff &&
++                    blue <= MobileLightmapWallBleedCutoff)
++                {
++                    continue;
++                }
++
++                var y = index / width;
++                var x = index - y * width;
++                var minY = Math.Max(0, y - 1);
++                var maxY = Math.Min(height - 1, y + 1);
++                var minX = Math.Max(0, x - 1);
++                var maxX = Math.Min(width - 1, x + 1);
++
++                for (var ny = minY; ny <= maxY; ny++)
++                {
++                    var row = ny * width;
++                    for (var nx = minX; nx <= maxX; nx++)
++                    {
++                        var neighbour = row + nx;
++                        if (neighbour == index || !solid[neighbour] || resolved[neighbour])
++                            continue;
++
++                        var baseIndex = neighbour * 3;
++                        if (bleed[baseIndex] >= red && bleed[baseIndex + 1] >= green &&
++                            bleed[baseIndex + 2] >= blue)
++                        {
++                            continue;
++                        }
++
++                        if (red > bleed[baseIndex])
++                            bleed[baseIndex] = red;
++                        if (green > bleed[baseIndex + 1])
++                            bleed[baseIndex + 1] = green;
++                        if (blue > bleed[baseIndex + 2])
++                            bleed[baseIndex + 2] = blue;
++
++                        if (seen[neighbour] != stamp)
++                        {
++                            seen[neighbour] = stamp;
++                            queue[tail++] = neighbour;
++                            if (tail == capacity)
++                                tail = 0;
++                        }
++                    }
 +                }
 +            }
 +
@@ -2733,10 +3056,13 @@ index 0000000..a95b98d
 +            var width = _mobileLightmapWidth;
 +            var height = _mobileLightmapHeight;
 +            var accum = _mobileLightmapAccum;
++            var solid = _mobileLightmapSolid;
 +            var pixels = _mobileLightmapPixels;
 +
 +            // Grid row 0 is the world bottom, but SetSubImage takes image-space rows
 +            // (top first) and flips them for OpenGL, so write the rows upside down.
++            // Alpha marks solid wall cells: the mobile shader masks them out of the
++            // bilinear floor interpolation so wall light cannot leak behind the wall.
 +            for (var y = 0; y < height; y++)
 +            {
 +                var source = y * width * 3;
@@ -2747,7 +3073,7 @@ index 0000000..a95b98d
 +                        ToByte(accum[source]),
 +                        ToByte(accum[source + 1]),
 +                        ToByte(accum[source + 2]),
-+                        (byte) 255);
++                        solid[y * width + x] ? (byte) 255 : (byte) 0);
 +                }
 +            }
 +        }
@@ -2956,13 +3282,16 @@ index 0000000..a95b98d
 +            var falloffLut = GetMobileLightmapFalloff(Math.Clamp(light.CurveFactor, 0f, 1f), light.Falloff);
 +            var lastIndex = falloffLut.Length - 1;
 +            var power = light.Energy;
-+            var color = light.Color;
++            // Content light colors are sRGB; the GPU light shader receives Color.FromSrgb
++            // (Clyde.ShaderProgram.SetUniform), so the CPU lightmap converts as well.
++            var color = Color.FromSrgb(light.Color);
 +            var cell = _mobileLightmapCell;
 +            var width = _mobileLightmapWidth;
 +            var height = _mobileLightmapHeight;
 +            var origin = _mobileLightmapMin;
 +            var position = lightData.Position;
 +            var accum = _mobileLightmapAccum;
++            var solid = _mobileLightmapSolid;
 +
 +            // The grid always covers every light center, clamping only guards the exact edge.
 +            var startX = Math.Clamp((int) MathF.Floor((position.X - origin.X) / cell), 0, width - 1);
@@ -3006,6 +3335,10 @@ index 0000000..a95b98d
 +                    var row = y * width;
 +                    for (var x = minX; x <= maxX; x++)
 +                    {
++                        // Walls are lit only by the wall bleed pass, never directly.
++                        if (solid[row + x])
++                            continue;
++
 +                        var squared = columns[x] + rowDistance + 1f;
 +                        if (squared >= radiusSquared)
 +                            continue;
@@ -3026,7 +3359,6 @@ index 0000000..a95b98d
 +            }
 +
 +            var seen = _mobileLightmapSeen;
-+            var solid = _mobileLightmapSolid;
 +            var queue = _mobileLightmapQueue;
 +
 +            _mobileLightmapStamp++;
@@ -3040,12 +3372,59 @@ index 0000000..a95b98d
 +            var head = 0;
 +            var tail = 0;
 +            var startIndex = startY * width + startX;
++            if (solid[startIndex])
++            {
++                // The light sits inside a wall tile: wall lamps are offset to the tile edge,
++                // and the half of those offsets on a negative world axis land in the wall
++                // cell. Start in the nearest open cell so the lamp lights the room it is
++                // mounted in and not the room on the other side of the wall.
++                var bestX = -1;
++                var bestY = -1;
++                var bestDistance = float.MaxValue;
++                for (var dy = -1; dy <= 1; dy++)
++                {
++                    var ny = startY + dy;
++                    if (ny < 0 || ny >= height)
++                        continue;
++
++                    for (var dx = -1; dx <= 1; dx++)
++                    {
++                        if (dx == 0 && dy == 0)
++                            continue;
++
++                        var nx = startX + dx;
++                        if (nx < 0 || nx >= width)
++                            continue;
++
++                        if (solid[ny * width + nx])
++                            continue;
++
++                        var offsetX = origin.X + (nx + 0.5f) * cell - position.X;
++                        var offsetY = origin.Y + (ny + 0.5f) * cell - position.Y;
++                        var distance = offsetX * offsetX + offsetY * offsetY;
++                        if (distance < bestDistance)
++                        {
++                            bestDistance = distance;
++                            bestX = nx;
++                            bestY = ny;
++                        }
++                    }
++                }
++
++                if (bestX < 0)
++                    return;
++
++                startX = bestX;
++                startY = bestY;
++                startIndex = startY * width + startX;
++            }
++
 +            seen[startIndex] = stamp;
 +            queue[tail++] = startX;
 +            queue[tail++] = startY;
 +
-+            // Every queued cell is lit once. Solid cells are lit like everything else but
-+            // light does not pass through them; the light's own cell always spreads.
++            // Every queued cell is lit once, and only open cells are queued: the flood
++            // stops at walls, which the bleed pass lights afterwards.
 +            while (head < tail)
 +            {
 +                var x = queue[head++];
@@ -3067,13 +3446,10 @@ index 0000000..a95b98d
 +                    accum[baseIndex + 2] += color.B * value;
 +                }
 +
-+                if (solid[index] && index != startIndex)
-+                    continue;
-+
 +                if (x < maxX)
 +                {
 +                    var neighbour = index + 1;
-+                    if (seen[neighbour] != stamp && !(columns[x + 1] + rowDistance + 1f >= radiusSquared))
++                    if (!solid[neighbour] && seen[neighbour] != stamp && !(columns[x + 1] + rowDistance + 1f >= radiusSquared))
 +                    {
 +                        seen[neighbour] = stamp;
 +                        queue[tail++] = x + 1;
@@ -3084,7 +3460,7 @@ index 0000000..a95b98d
 +                if (x > minX)
 +                {
 +                    var neighbour = index - 1;
-+                    if (seen[neighbour] != stamp && !(columns[x - 1] + rowDistance + 1f >= radiusSquared))
++                    if (!solid[neighbour] && seen[neighbour] != stamp && !(columns[x - 1] + rowDistance + 1f >= radiusSquared))
 +                    {
 +                        seen[neighbour] = stamp;
 +                        queue[tail++] = x - 1;
@@ -3096,7 +3472,7 @@ index 0000000..a95b98d
 +                if (y < maxY)
 +                {
 +                    var neighbour = index + width;
-+                    if (seen[neighbour] != stamp && !(columnDistance + rows[y + 1] + 1f >= radiusSquared))
++                    if (!solid[neighbour] && seen[neighbour] != stamp && !(columnDistance + rows[y + 1] + 1f >= radiusSquared))
 +                    {
 +                        seen[neighbour] = stamp;
 +                        queue[tail++] = x;
@@ -3107,7 +3483,7 @@ index 0000000..a95b98d
 +                if (y > minY)
 +                {
 +                    var neighbour = index - width;
-+                    if (seen[neighbour] != stamp && !(columnDistance + rows[y - 1] + 1f >= radiusSquared))
++                    if (!solid[neighbour] && seen[neighbour] != stamp && !(columnDistance + rows[y - 1] + 1f >= radiusSquared))
 +                    {
 +                        seen[neighbour] = stamp;
 +                        queue[tail++] = x;
@@ -4319,7 +4695,7 @@ index ca60ad6..cdfd455 100644
  
              public IEnumerable<ResPath> FindFiles(ResPath path)
 diff --git a/Robust.Client/ResourceManagement/ResourceCache.Preload.cs b/Robust.Client/ResourceManagement/ResourceCache.Preload.cs
-index 13d9641..46f14dd 100644
+index 13d9641..5e6e230 100644
 --- a/Robust.Client/ResourceManagement/ResourceCache.Preload.cs
 +++ b/Robust.Client/ResourceManagement/ResourceCache.Preload.cs
 @@ -18,6 +18,7 @@ using Robust.Shared.Graphics;
@@ -4330,20 +4706,32 @@ index 13d9641..46f14dd 100644
  using SixLabors.ImageSharp;
  using SixLabors.ImageSharp.PixelFormats;
  
-@@ -39,8 +40,11 @@ namespace Robust.Client.ResourceManagement
+@@ -39,17 +40,29 @@ namespace Robust.Client.ResourceManagement
          {
              var sawmill = _logManager.GetSawmill("res.preload");
  
+-            if (_configurationManager.GetCVar(CVars.ResRsiPreloadingEnabled))
+-                PreloadRsis(sawmill);
++            var rsiPreloading = _configurationManager.GetCVar(CVars.ResRsiPreloadingEnabled);
++            var texturePreloading = _configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled);
++            if (!rsiPreloading && !texturePreloading)
++            {
++                sawmill.Debug("Skipping RSI preloading due to CVar value.");
++                sawmill.Debug("Skipping texture preloading due to CVar value.");
++                return;
++            }
++
 +            // Both passes below filter the same /Textures/ listing; walk the directory tree once.
 +            var textureFiles = _manager.ContentFindFiles("/Textures/").ToArray();
 +
-             if (_configurationManager.GetCVar(CVars.ResRsiPreloadingEnabled))
--                PreloadRsis(sawmill);
++            if (rsiPreloading)
 +                PreloadRsis(sawmill, textureFiles);
              else
                  sawmill.Debug("Skipping RSI preloading due to CVar value.");
-             if (!_configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled))
-@@ -49,7 +53,7 @@ namespace Robust.Client.ResourceManagement
+-            if (!_configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled))
++            if (!texturePreloading)
+             {
+                 sawmill.Debug($"Skipping texture preloading due to CVar value.");
                  return;
              }
  
@@ -4352,7 +4740,7 @@ index 13d9641..46f14dd 100644
          }
  
          public void AddToDeserialize(SpriteComponent component)
-@@ -99,13 +103,13 @@ namespace Robust.Client.ResourceManagement
+@@ -99,13 +112,13 @@ namespace Robust.Client.ResourceManagement
  			}
          }
  
@@ -4368,7 +4756,7 @@ index 13d9641..46f14dd 100644
                  // Skip PNG files inside RSIs.
                  .Where(p => p.Extension == "png" && !p.ToString().Contains(".rsi/") && !resList.ContainsKey(p))
                  .Select(p => new TextureResource.LoadStepData {Path = p})
-@@ -187,16 +191,16 @@ namespace Robust.Client.ResourceManagement
+@@ -187,16 +200,16 @@ namespace Robust.Client.ResourceManagement
                  sw.Elapsed);
          }
  
@@ -4722,15 +5110,16 @@ index 29c54bc..8d720ce 100644
          void TextEditing(TextEditingEventArgs textEvent);
 diff --git a/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs b/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs
 new file mode 100644
-index 0000000..b2c6df3
+index 0000000..494a732
 --- /dev/null
 +++ b/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs
-@@ -0,0 +1,1522 @@
+@@ -0,0 +1,1748 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Globalization;
 +using System.IO;
 +using System.Numerics;
++using System.Reflection;
 +using Robust.Client.Graphics;
 +using Robust.Client.Input;
 +using Robust.Client.State;
@@ -4739,10 +5128,12 @@ index 0000000..b2c6df3
 +using Robust.Client.UserInterface.CustomControls;
 +using Robust.Shared;
 +using Robust.Shared.Configuration;
++using Robust.Shared.GameObjects;
 +using Robust.Shared.Input;
 +using Robust.Shared.IoC;
 +using Robust.Shared.Map;
 +using Robust.Shared.Maths;
++using Robust.Shared.Timing;
 +
 +
 +namespace Robust.Client.UserInterface.Mobile;
@@ -4751,6 +5142,8 @@ index 0000000..b2c6df3
 +{
 +    [Dependency] private readonly IConfigurationManager _cfg = default!;
 +    [Dependency] private readonly IStateManager _stateManager = default!;
++    [Dependency] private IEntityManager _entityManager = default!;
++    [Dependency] private IEntitySystemManager _entitySystemManager = default!;
 +    [Dependency] private IInputManager _inputManager = default!;
 +
 +
@@ -4804,6 +5197,16 @@ index 0000000..b2c6df3
 +    private readonly PojavActionButton _runButton;
 +    private readonly PojavActionButton _dropButton;
 +    private readonly PojavActionButton _bagButton;
++    private readonly PojavActionButton _fireButton;
++    private readonly PojavActionButton _swingButton;
++    private readonly PojavActionButton _combatButton;
++
++    private Type? _actionsSystemType;
++    private object? _actionsSystem;
++    private MethodInfo? _getClientActionsMethod;
++    private MethodInfo? _triggerActionMethod;
++    private float _combatSyncTimer;
++    private const float CombatSyncInterval = 0.35f;
 +
 +    private readonly Dictionary<long, Control> _claimedTouches = new();
 +
@@ -4929,6 +5332,15 @@ index 0000000..b2c6df3
 +        // V opens the backpack storage directly; the old INV key opened the
 +        // whole inventory menu and is replaced by BAG.
 +        _bagButton = CreateButton("BAG", Keyboard.Key.V, id: "bag", accent: new Color(26, 188, 156));
++
++        // FIRE and SWING hold the world mouse buttons for the whole touch; the aim
++        // stick only moves the cursor. COMBAT mirrors the content Combat Mode action.
++        _fireButton = CreateButton("FIRE", null, PojavSpecialAction.Primary, id: "fire", accent: new Color(231, 76, 60));
++        _fireButton.OnPressed = PrepareAttack;
++        _swingButton = CreateButton("SWING", null, PojavSpecialAction.Secondary, id: "swing", accent: new Color(230, 126, 34));
++        _swingButton.OnPressed = PrepareAttack;
++        _combatButton = CreateButton("COMBAT", null, PojavSpecialAction.None, id: "combat", accent: new Color(192, 57, 43), isToggle: true);
++        _combatButton.OnPressed = ToggleCombatMode;
 +
 +        _defaultButtons.AddRange(_allButtons);
 +
@@ -5401,6 +5813,12 @@ index 0000000..b2c6df3
 +            {
 +                btn.Release();
 +            }
++
++            _combatButton.SetToggleState(false);
++        }
++        else
++        {
++            _combatSyncTimer = 0f;
 +        }
 +
 +        ApplyVisibility();
@@ -5411,6 +5829,196 @@ index 0000000..b2c6df3
 +        _clusterContainer.Visible = _inGameplay && !_controlsHidden;
 +        _topUtilityContainer.Visible = _inGameplay;
 +        _editorBarContainer.Visible = _inGameplay && IsEditMode;
++    }
++
++    /// <summary>
++    /// FIRE/SWING always act as attacks: clear Shift/Ctrl modifiers and make sure
++    /// the content Combat Mode action is on, so a single tap attacks.
++    /// </summary>
++    private void PrepareAttack()
++    {
++        ResetExamMode();
++        ResetPullMode();
++        EnsureCombatMode();
++    }
++
++    private void EnsureCombatMode()
++    {
++        if (!TryGetCombatAction(out _, out var toggled) || toggled)
++            return;
++
++        TriggerCombatAction();
++        _combatSyncTimer = 0.25f;
++        if (TryGetCombatAction(out _, out var nowToggled))
++            _combatButton.SetToggleState(nowToggled);
++    }
++
++    private void ToggleCombatMode()
++    {
++        if (!TryGetCombatAction(out _, out var toggled))
++        {
++            _combatButton.SetToggleState(false);
++            System.Console.WriteLine("[MobileControls] Combat mode action was not found on the local player");
++            return;
++        }
++
++        TriggerCombatAction();
++        _combatSyncTimer = 0.25f;
++        if (TryGetCombatAction(out _, out var nowToggled))
++            _combatButton.SetToggleState(nowToggled);
++        else
++            _combatButton.SetToggleState(!toggled);
++    }
++
++    /// <summary>
++    /// Finds the content's client ActionSystem through reflection. The engine cannot
++    /// reference content assemblies, and going through the ActionsSystem is exactly
++    /// what the action button in the Actions window does on click. Unlike looking for
++    /// an ActionButton in the UI tree it also works when the hotbar is empty or the
++    /// Actions window has never been opened.
++    /// </summary>
++    private bool TryGetActionsSystem()
++    {
++        if (_actionsSystem != null && _getClientActionsMethod != null && _triggerActionMethod != null)
++            return true;
++
++        try
++        {
++            var type = _actionsSystemType ?? FindActionsSystemType();
++            if (type == null)
++                return false;
++
++            if (!_entitySystemManager.TryGetEntitySystem(type, out var system) || system == null)
++                return false;
++
++            _actionsSystemType = type;
++            _actionsSystem = system;
++            _getClientActionsMethod = type.GetMethod("GetClientActions", BindingFlags.Public | BindingFlags.Instance);
++            _triggerActionMethod = type.GetMethod("TriggerAction", BindingFlags.Public | BindingFlags.Instance);
++            return _getClientActionsMethod != null && _triggerActionMethod != null;
++        }
++        catch
++        {
++            return false;
++        }
++    }
++
++    private static Type? FindActionsSystemType()
++    {
++        var type = Type.GetType("Content.Client.Actions.ActionsSystem, Content.Client");
++        if (type != null)
++            return type;
++
++        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
++        {
++            type = assembly.GetType("Content.Client.Actions.ActionsSystem", throwOnError: false);
++            if (type != null)
++                return type;
++        }
++
++        return null;
++    }
++
++    private bool TryGetCombatAction(out object? actionEntity, out bool toggled)
++    {
++        actionEntity = null;
++        toggled = false;
++
++        if (!TryGetActionsSystem())
++            return false;
++
++        try
++        {
++            if (_getClientActionsMethod!.Invoke(_actionsSystem, null) is not System.Collections.IEnumerable actions)
++                return false;
++
++            foreach (var action in actions)
++            {
++                if (action == null)
++                    continue;
++
++                var actionType = action.GetType();
++                var comp = actionType.GetField("Comp", BindingFlags.Public | BindingFlags.Instance)?.GetValue(action);
++                if (comp == null || comp.GetType().Name != "ActionComponent")
++                    continue;
++
++                var compType = comp.GetType();
++                var ownerField = actionType.GetField("Owner", BindingFlags.Public | BindingFlags.Instance);
++                if (ownerField?.GetValue(action) is not EntityUid owner || !IsCombatAction(owner, comp, compType))
++                    continue;
++
++                var toggledField = compType.GetField("Toggled", BindingFlags.Public | BindingFlags.Instance);
++                if (toggledField == null)
++                    continue;
++
++                actionEntity = action;
++                toggled = (bool)toggledField.GetValue(comp)!;
++                return true;
++            }
++        }
++        catch
++        {
++            // Content APIs are reflection-only from the engine; treat as unavailable.
++        }
++
++        return false;
++    }
++
++    private void TriggerCombatAction()
++    {
++        if (!TryGetCombatAction(out var action, out _) || action == null)
++            return;
++
++        try
++        {
++            _triggerActionMethod!.Invoke(_actionsSystem, new[] { action, (object) false });
++        }
++        catch
++        {
++            // Never let an action lookup break the pad button.
++        }
++    }
++
++    private bool IsCombatAction(EntityUid owner, object comp, Type compType)
++    {
++        try
++        {
++            var protoId = _entityManager.GetComponent<MetaDataComponent>(owner).EntityPrototype?.ID;
++            if (protoId != null && protoId.Contains("CombatModeToggle", StringComparison.Ordinal))
++                return true;
++        }
++        catch
++        {
++            // Fall through to the icon check.
++        }
++
++        var icon = compType.GetField("Icon", BindingFlags.Public | BindingFlags.Instance)?.GetValue(comp);
++        var iconOn = compType.GetField("IconOn", BindingFlags.Public | BindingFlags.Instance)?.GetValue(comp);
++        return IsHarmIcon(icon) || IsHarmIcon(iconOn);
++    }
++
++    private static bool IsHarmIcon(object? spec)
++    {
++        if (spec == null || spec.GetType().Name != "Texture")
++            return false;
++
++        var path = spec.GetType().GetProperty("TexturePath")?.GetValue(spec)?.ToString();
++        return path != null && path.Contains("Actions/harm", StringComparison.OrdinalIgnoreCase);
++    }
++
++    protected override void FrameUpdate(FrameEventArgs args)
++    {
++        base.FrameUpdate(args);
++
++        _combatSyncTimer -= args.DeltaSeconds;
++        if (_combatSyncTimer > 0f)
++            return;
++
++        _combatSyncTimer = CombatSyncInterval;
++        if (TryGetCombatAction(out _, out var toggled))
++            _combatButton.SetToggleState(toggled);
++        else
++            _combatButton.SetToggleState(false);
 +    }
 +
 +    private void ToggleEditMode()
@@ -6133,6 +6741,7 @@ index 0000000..b2c6df3
 +        var stickRadius = finalSize.Y * 0.20f;
 +        var utilSize = finalSize.Y * 0.19f;
 +        var runSize = finalSize.Y * 0.18f;
++        var attackSize = finalSize.Y * 0.20f;
 +        var moveCenter = new Vector2(finalSize.X * 0.21f, finalSize.Y * 0.775f);
 +        var aimCenter = new Vector2(finalSize.X * 0.79f, finalSize.Y * 0.775f);
 +
@@ -6180,9 +6789,12 @@ index 0000000..b2c6df3
 +        PlaceAt(_escButton, 0.0922f, 0.5661f, utilSize);
 +        PlaceAt(_pullButton, 0.21f, 0.4795f, utilSize);
 +        PlaceAt(_dropButton, 0.3278f, 0.5661f, utilSize);
-+        PlaceAt(_bagButton, 0.6722f, 0.5661f, utilSize);
-+        PlaceAt(_examButton, 0.79f, 0.4795f, utilSize);
-+        PlaceAt(_runButton, 0.5544f, 0.5661f, runSize);
++        PlaceAt(_combatButton, 0.0922f, 0.34f, utilSize);
++        PlaceAt(_bagButton, 0.47f, 0.5661f, utilSize);
++        PlaceAt(_examButton, 0.40f, 0.39f, utilSize);
++        PlaceAt(_runButton, 0.5544f, 0.42f, runSize);
++        PlaceAt(_fireButton, 0.6722f, 0.5661f, attackSize);
++        PlaceAt(_swingButton, 0.79f, 0.4795f, attackSize);
 +        PlaceAt(_zButton, 0.9078f, 0.5661f, utilSize);
 +
 +        // User-made buttons keep their saved place.
@@ -6191,7 +6803,8 @@ index 0000000..b2c6df3
 +            if (!btn.CustomPosition.HasValue)
 +                continue;
 +            if (btn == _zButton || btn == _runButton || btn == _dropButton || btn == _pullButton ||
-+                btn == _escButton || btn == _examButton || btn == _bagButton)
++                btn == _escButton || btn == _examButton || btn == _bagButton ||
++                btn == _fireButton || btn == _swingButton || btn == _combatButton)
 +                continue;
 +            var customSize = btn.CustomSize ?? utilSize;
 +            ArrangeChild(btn, btn.CustomPosition.Value, new Vector2(customSize, customSize), finalSize);
@@ -6211,6 +6824,7 @@ index 0000000..b2c6df3
 +            {
 +                if (btn == _zButton || btn == _runButton || btn == _dropButton || btn == _pullButton ||
 +                    btn == _escButton || btn == _examButton || btn == _bagButton ||
++                    btn == _fireButton || btn == _swingButton || btn == _combatButton ||
 +                    btn.CustomPosition.HasValue)
 +                    ClampToSafe(btn);
 +            }
@@ -6250,10 +6864,10 @@ index 0000000..b2c6df3
 +}
 diff --git a/Robust.Client/UserInterface/Mobile/PojavActionButton.cs b/Robust.Client/UserInterface/Mobile/PojavActionButton.cs
 new file mode 100644
-index 0000000..ab3df7c
+index 0000000..2b353de
 --- /dev/null
 +++ b/Robust.Client/UserInterface/Mobile/PojavActionButton.cs
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,749 @@
 +using System;
 +using System.Numerics;
 +using System.Collections.Generic;
@@ -6266,6 +6880,7 @@ index 0000000..ab3df7c
 +using Robust.Shared.Input;
 +using Robust.Shared.IoC;
 +using Robust.Shared.Maths;
++using Robust.Shared.Timing;
 +
 +namespace Robust.Client.UserInterface.Mobile;
 +
@@ -6290,6 +6905,19 @@ index 0000000..ab3df7c
 +    [Dependency] private readonly IInputManager _inputManager = default!;
 +    [Dependency] private readonly IClyde _clyde = default!;
 +    [Dependency] private readonly IResourceCache _resourceCache = default!;
++    [Dependency] private IEyeManager _eyeManager = default!;
++    [Dependency] private IGameTiming _timing = default!;
++
++    // Primary / Secondary attack buttons hold a world mouse binding. A quick tap
++    // may be pressed and released inside one frame, while guns and melee read
++    // CmdStates during the next simulation tick, so the release waits until at
++    // least one tick has seen the button down.
++    private BoundKeyFunction _attackFunction;
++    private bool _attackHeld;
++    private bool _attackReleasePending;
++    private GameTick _attackPressTick;
++    private TimeSpan _attackPressReal;
++    private const double AttackReleaseFallbackSeconds = 0.5;
 +
 +    public string Id { get; set; } = string.Empty;
 +    public Vector2 DefaultPosition { get; set; }
@@ -6329,6 +6957,19 @@ index 0000000..ab3df7c
 +            ExecuteUp();
 +            OnReleased?.Invoke();
 +        }
++    }
++
++    /// <summary>
++    /// Updates the drawn toggle state without firing callbacks, used when the
++    /// real state lives in content (for example the Combat Mode action).
++    /// </summary>
++    public void SetToggleState(bool toggled)
++    {
++        if (!IsToggle || IsToggled == toggled)
++            return;
++
++        IsToggled = toggled;
++        _isPressed = toggled;
 +    }
 +
 +    private bool _isPressed;
@@ -6408,8 +7049,10 @@ index 0000000..ab3df7c
 +        }
 +
 +        _isPressed = true;
-+        ExecuteDown();
++        // OnPressed prepares the gesture (for attacks it turns combat mode on
++        // and clears Shift/Ctrl modes) before the mouse binding goes down.
 +        OnPressed?.Invoke();
++        ExecuteDown();
 +    }
 +
 +    public void OnTouchUp(long fingerId)
@@ -6432,6 +7075,13 @@ index 0000000..ab3df7c
 +    public void Release()
 +    {
 +        _activeFingerId = null;
++        if (_attackHeld || _attackReleasePending)
++        {
++            _attackHeld = false;
++            _attackReleasePending = false;
++            SendAttackState(BoundKeyState.Up);
++        }
++
 +        if (_isPressed && !IsToggle)
 +        {
 +            _isPressed = false;
@@ -6493,8 +7143,8 @@ index 0000000..ab3df7c
 +        }
 +
 +        _isPressed = true;
-+        ExecuteDown();
 +        OnPressed?.Invoke();
++        ExecuteDown();
 +        args.Handle();
 +    }
 +
@@ -6568,6 +7218,12 @@ index 0000000..ab3df7c
 +
 +    private void ExecuteDown()
 +    {
++        if (SpecialAction is PojavSpecialAction.Primary or PojavSpecialAction.Secondary)
++        {
++            BeginAttack();
++            return;
++        }
++
 +        if (SpecialAction == PojavSpecialAction.KeyboardToggle)
 +        {
 +            _keyboardActive = !_keyboardActive;
@@ -6575,12 +7231,6 @@ index 0000000..ab3df7c
 +                _clyde.MainWindow?.TextInputStart();
 +            else
 +                _clyde.MainWindow?.TextInputStop();
-+            return;
-+        }
-+
-+        if (SpecialAction == PojavSpecialAction.Secondary)
-+        {
-+            MobileControlsOverlay.IsSecondaryActive = true;
 +            return;
 +        }
 +
@@ -6599,14 +7249,14 @@ index 0000000..ab3df7c
 +
 +    private void ExecuteUp()
 +    {
-+        if (SpecialAction == PojavSpecialAction.KeyboardToggle)
-+            return;
-+
-+        if (SpecialAction == PojavSpecialAction.Secondary)
++        if (SpecialAction is PojavSpecialAction.Primary or PojavSpecialAction.Secondary)
 +        {
-+            MobileControlsOverlay.IsSecondaryActive = false;
++            EndAttack();
 +            return;
 +        }
++
++        if (SpecialAction == PojavSpecialAction.KeyboardToggle)
++            return;
 +
 +        if (SpecialAction == PojavSpecialAction.Throw)
 +        {
@@ -6619,6 +7269,67 @@ index 0000000..ab3df7c
 +        {
 +            _inputManager.KeyUp(new KeyEventArgs(ActionKey.Value, false, false, false, false, false, 0));
 +        }
++    }
++
++    private void BeginAttack()
++    {
++        _attackFunction = SpecialAction == PojavSpecialAction.Primary
++            ? EngineKeyFunctions.Use
++            : EngineKeyFunctions.UseSecondary;
++        _attackHeld = true;
++        _attackReleasePending = false;
++        _attackPressTick = _timing.CurTick;
++        _attackPressReal = _timing.RealTime;
++        SendAttackState(BoundKeyState.Down);
++    }
++
++    private void EndAttack()
++    {
++        if (!_attackHeld)
++            return;
++
++        _attackHeld = false;
++        if (_timing.CurTick == _attackPressTick)
++        {
++            // No simulation tick has seen the press yet; release on the first
++            // frame after one tick has run.
++            _attackReleasePending = true;
++            return;
++        }
++
++        SendAttackState(BoundKeyState.Up);
++    }
++
++    // World-only path: a dedicated attack button must fire at the aim cursor even
++    // when that cursor sits over the HUD, the hotbar or the pad itself.
++    private void SendAttackState(BoundKeyState state)
++    {
++        if (_attackFunction == default)
++            return;
++
++        // Before the first aim/tap the synthetic cursor has no window yet; attack
++        // from the screen centre instead of an invalid screen position.
++        if (!_inputManager.MouseScreenPosition.IsValid)
++            _clyde.InjectMouseMoveTo(new Vector2(_clyde.ScreenSize.X / 2f, _clyde.ScreenSize.Y / 2f));
++
++        var viewport = _eyeManager.MainViewport as Control;
++        var args = new BoundKeyEventArgs(_attackFunction, state, _inputManager.MouseScreenPosition, false);
++        _inputManager.ViewportKeyEvent(viewport, args);
++    }
++
++    protected override void FrameUpdate(FrameEventArgs args)
++    {
++        base.FrameUpdate(args);
++
++        if (!_attackReleasePending)
++            return;
++
++        if (_timing.CurTick == _attackPressTick &&
++            (_timing.RealTime - _attackPressReal).TotalSeconds < AttackReleaseFallbackSeconds)
++            return;
++
++        _attackReleasePending = false;
++        SendAttackState(BoundKeyState.Up);
 +    }
 +
 +    protected internal override void Draw(DrawingHandleScreen handle)
@@ -6906,13 +7617,12 @@ index 0000000..ab3df7c
 +        }
 +    }
 +}
-+
 diff --git a/Robust.Client/UserInterface/Mobile/VirtualThumbstick.cs b/Robust.Client/UserInterface/Mobile/VirtualThumbstick.cs
 new file mode 100644
-index 0000000..ca2f0fd
+index 0000000..b87c1a4
 --- /dev/null
 +++ b/Robust.Client/UserInterface/Mobile/VirtualThumbstick.cs
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,407 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Numerics;
@@ -6953,11 +7663,6 @@ index 0000000..ca2f0fd
 +
 +    private bool _isPressed;
 +    private Vector2 _knobOffset = Vector2.Zero;
-+    private bool _attackHeld;
-+
-+    // Pushing the aim stick out this far also holds the primary attack, the way
-+    // a PC player aims with the mouse and holds the left button.
-+    private const float AttackThreshold = 0.45f;
 +    private Vector2? _dragTouchOffset;
 +    private readonly HashSet<Keyboard.Key> _activeKeys = new();
 +    // Reused by UpdateMovementKeys, which runs on every touch move.
@@ -6973,9 +7678,6 @@ index 0000000..ca2f0fd
 +    }
 +
 +    private long? _activeFingerId;
-+    private long _lastAimTapMs = -10000;
-+    private float _pressElapsed;
-+    private bool _pressMoved;
 +
 +    public void OnTouchDown(long fingerId, Vector2 localPos)
 +    {
@@ -6984,11 +7686,7 @@ index 0000000..ca2f0fd
 +
 +        _activeFingerId = fingerId;
 +        _isPressed = true;
-+        _pressElapsed = 0f;
-+        _pressMoved = false;
 +        var offset = localPos - (Size / 2f);
-+        if (offset.LengthSquared() > Deadzone * Deadzone)
-+            _pressMoved = true;
 +        UpdateStickOffset(offset);
 +    }
 +
@@ -7019,41 +7717,29 @@ index 0000000..ca2f0fd
 +        if (!IsAimStick || !_isPressed)
 +            return;
 +
-+        _pressElapsed += args.DeltaSeconds;
-+
 +        var length = _knobOffset.Length();
 +        if (length < Deadzone)
-+        {
-+            SetAttackHeld(false);
 +            return;
-+        }
 +
 +        var strength = MathF.Min(length / Radius, 1f);
 +        var dir = _knobOffset / length;
-+        _clyde.InjectMouseMove(dir * (AimSpeed * strength * args.DeltaSeconds));
-+        SetAttackHeld(strength >= AttackThreshold);
++        var delta = dir * (AimSpeed * strength * args.DeltaSeconds);
++
++        // Move the cursor absolutely instead of relatively: on Android there is no
++        // mouse motion, so the hovered window is not set until the first injected
++        // move, and the relative path would update a cursor the rest of the game
++        // still reads as invalid. Start from the middle when no cursor exists yet.
++        var screen = _inputManager.MouseScreenPosition;
++        var position = screen.IsValid
++            ? screen.Position
++            : new Vector2(_clyde.ScreenSize.X / 2f, _clyde.ScreenSize.Y / 2f);
++        _clyde.InjectMouseMoveTo(position + delta);
 +    }
 +
 +    public void ReleaseStick()
 +    {
 +        if (!_isPressed)
 +            return;
-+
-+        SetAttackHeld(false);
-+
-+        // Terraria style: a quick tap of the aim stick works as a normal click.
-+        // Two taps in a row are the heavy, wide swing a PC player makes with the
-+        // right mouse button.
-+        if (IsAimStick && !_pressMoved && _pressElapsed < 0.25f)
-+        {
-+            var now = Environment.TickCount64;
-+            var doubleTap = now - _lastAimTapMs < 350;
-+            _lastAimTapMs = doubleTap ? -10000 : now;
-+            var button = doubleTap ? Keyboard.Key.MouseRight : Keyboard.Key.MouseLeft;
-+            var click = new KeyEventArgs(button, false, false, false, false, false, 0);
-+            _inputManager.KeyDown(click);
-+            _inputManager.KeyUp(click);
-+        }
 +
 +        _activeFingerId = null;
 +        _isPressed = false;
@@ -7068,7 +7754,7 @@ index 0000000..ca2f0fd
 +        var center = Size / 2f;
 +        var distSq = (point - center).LengthSquared();
 +        // Generous hit area: touching slightly beside the stick still starts steering.
-+        var touchRadius = Radius + 45f;
++        var touchRadius = Radius + 24f;
 +        return distSq <= touchRadius * touchRadius;
 +    }
 +
@@ -7224,19 +7910,6 @@ index 0000000..ca2f0fd
 +
 +        _activeKeys.Clear();
 +        _activeKeys.UnionWith(newKeys);
-+    }
-+
-+    private void SetAttackHeld(bool held)
-+    {
-+        if (_attackHeld == held)
-+            return;
-+
-+        _attackHeld = held;
-+        var click = new KeyEventArgs(Keyboard.Key.MouseLeft, false, false, false, false, false, 0);
-+        if (held)
-+            _inputManager.KeyDown(click);
-+        else
-+            _inputManager.KeyUp(click);
 +    }
 +
 +    private void ReleaseAllKeys()
@@ -7399,7 +8072,7 @@ index 7257588..f6cab0f 100644
  
          Stylesheet = new Stylesheet(new StyleRule[]
 diff --git a/Robust.Client/UserInterface/UserInterfaceManager.Input.cs b/Robust.Client/UserInterface/UserInterfaceManager.Input.cs
-index 274aa2a..f700e47 100644
+index 274aa2a..d22215f 100644
 --- a/Robust.Client/UserInterface/UserInterfaceManager.Input.cs
 +++ b/Robust.Client/UserInterface/UserInterfaceManager.Input.cs
 @@ -46,6 +46,29 @@ internal partial class UserInterfaceManager
@@ -7432,7 +8105,7 @@ index 274aa2a..f700e47 100644
      private WindowRoot? _focusedRoot;
  
      private static (Control control, Vector2 rel)? MouseFindControlAtPos(Control control, Vector2 position)
-@@ -103,6 +126,15 @@ internal partial class UserInterfaceManager
+@@ -103,6 +126,16 @@ internal partial class UserInterfaceManager
              return;
          }
  
@@ -7440,6 +8113,7 @@ index 274aa2a..f700e47 100644
 +        {
 +            _touchDownPos = args.PointerLocation.Position;
 +            _touchLastPos = args.PointerLocation.Position;
++            _touchDragLastPos = args.PointerLocation.Position;
 +            _isTouchScrolling = false;
 +            _touchDownTarget = control;
 +            _activeScrollTarget = FindScrollable(control);
@@ -7448,7 +8122,7 @@ index 274aa2a..f700e47 100644
          var guiArgs = new GUIBoundKeyEventArgs(args.Function, args.State, args.PointerLocation, args.CanFocus,
              args.PointerLocation.Position / control.UIScale - control.GlobalPosition,
              args.PointerLocation.Position - control.GlobalPixelPosition);
-@@ -121,6 +153,21 @@ internal partial class UserInterfaceManager
+@@ -121,6 +154,21 @@ internal partial class UserInterfaceManager
  
      public void KeyBindUp(BoundKeyEventArgs args)
      {
@@ -7470,7 +8144,7 @@ index 274aa2a..f700e47 100644
          // Only raise keybind-up for the control on which we previously raised keybind-down
          if (!_focusedControls.Remove(args.Function, out var control) || !control.VisibleInTree)
              return;
-@@ -137,9 +184,73 @@ internal partial class UserInterfaceManager
+@@ -137,9 +185,73 @@ internal partial class UserInterfaceManager
          args.Handle();
      }
  
@@ -7544,7 +8218,7 @@ index 274aa2a..f700e47 100644
          // Update which control is considered hovered.
          var newHovered = MouseGetControl(mouseMoveEventArgs.Position);
          SetHovered(newHovered);
-@@ -583,4 +694,133 @@ internal partial class UserInterfaceManager
+@@ -583,4 +695,238 @@ internal partial class UserInterfaceManager
  
          return pos - control.GlobalPosition;
      }
@@ -7562,6 +8236,81 @@ index 274aa2a..f700e47 100644
 +
 +    private Control? _touchClickControl;
 +    private Vector2 _touchClickRelative;
++    private bool _touchClickUseDispatched;
++    private Vector2 _touchDragLastPos;
++
++    /// <summary>
++    /// Moves a finger that is on a HUD control or popup. Lists under it scroll, and
++    /// other controls receive normal mouse-move events while focused, so sliders,
++    /// scrollbars, the chat resize border and the minimap can be dragged by touch.
++    /// </summary>
++    public void InjectTouchMove(ScreenCoordinates pointerLocation)
++    {
++        if (ProcessTouchScroll(pointerLocation.Position))
++            return;
++
++        var target = ControlFocused ?? MouseGetControl(pointerLocation);
++        if (target == null || !target.VisibleInTree)
++            return;
++
++        var pos = pointerLocation.Position;
++        var relative = pos - _touchDragLastPos;
++        _touchDragLastPos = pos;
++
++        var guiArgs = new GUIMouseMoveEventArgs(
++            relative / target.UIScale,
++            target,
++            pos / target.UIScale,
++            pointerLocation,
++            pos / target.UIScale - target.GlobalPosition,
++            pos - target.GlobalPixelPosition);
++
++        _doMouseGuiInput(target, guiArgs, (c, ev) => c.MouseMove(ev));
++    }
++
++    /// <summary>
++    /// Mirrors the modal-stack handling of <see cref="HandleCanFocusDown"/> for a
++    /// touch that is dispatched directly to a control. Returns true when a Stop
++    /// modal claimed the tap and it must not reach the control underneath.
++    /// </summary>
++    private bool HandleTouchModals(ScreenCoordinates pointerLocation)
++    {
++        for (var i = _modalStack.Count - 1; i >= 0; i--)
++        {
++            var top = _modalStack[i];
++            var offset = pointerLocation.Position - top.GlobalPixelPosition;
++            if (top.HasPoint(offset / top.UIScale))
++                break;
++
++            if (top.MouseFilter != Control.MouseFilterMode.Stop)
++            {
++                if (top is not Popup { CloseOnClick: false })
++                    RemoveModal(top);
++            }
++            else
++            {
++                ControlFocused = top;
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private void DispatchTouchUseUp(Control control, ScreenCoordinates pointerLocation)
++    {
++        var relativePixel = pointerLocation.Position - control.GlobalPixelPosition;
++        var pointer = new ScreenCoordinates((Vector2) control.GlobalPixelPosition + relativePixel,
++            pointerLocation.Window);
++        var useArgs = new GUIBoundKeyEventArgs(
++            EngineKeyFunctions.Use,
++            BoundKeyState.Up,
++            pointer,
++            true,
++            relativePixel / control.UIScale,
++            relativePixel);
++        _doGuiInput(control, useArgs, (c, ev) => c.KeyBindUp(ev));
++    }
 +
 +    /// <summary>
 +    /// Dispatches a touch press to the control under the finger. Touch does not
@@ -7570,15 +8319,6 @@ index 274aa2a..f700e47 100644
 +    /// against its own global position, so the pointer location must be built
 +    /// from the hit test result, not from the raw screen coordinates.
 +    /// </summary>
-+    /// <summary>
-+    /// Feeds a dragging finger that is not a mouse press (HUD, popups) into the same
-+    /// list scrolling the mouse path uses, so lists can be scrolled by touch.
-+    /// </summary>
-+    public void InjectTouchMove(ScreenCoordinates pointerLocation)
-+    {
-+        ProcessTouchScroll(pointerLocation.Position);
-+    }
-+
 +    public bool InjectTouchClick(ScreenCoordinates pointerLocation, bool down)
 +    {
 +        Control? control;
@@ -7586,6 +8326,9 @@ index 274aa2a..f700e47 100644
 +
 +        if (down)
 +        {
++            if (HandleTouchModals(pointerLocation))
++                return true;
++
 +            var hit = MouseGetControlAndRel(pointerLocation);
 +            if (hit == null || !hit.Value.control.VisibleInTree)
 +                return false;
@@ -7606,29 +8349,44 @@ index 274aa2a..f700e47 100644
 +        }
 +        else
 +        {
-+            // While scrolling the finger is not clicking: drop the pending click.
-+            if (_isTouchScrolling)
++            control = _touchClickControl;
++            _touchClickControl = null;
++
++            var wasScrolling = _isTouchScrolling;
++            _isTouchScrolling = false;
++            _activeScrollTarget = null;
++            _touchDownTarget = null;
++
++            // While scrolling the finger is not clicking: drop the pending click,
++            // but release the Use binding that went down with it, otherwise controls
++            // like the minimap would stay stuck in their drag state.
++            if (wasScrolling)
 +            {
-+                _touchClickControl = null;
-+                _activeScrollTarget = null;
-+                _touchDownTarget = null;
-+                _isTouchScrolling = false;
++                if (control != null && _touchClickUseDispatched && control.VisibleInTree)
++                    DispatchTouchUseUp(control, pointerLocation);
++                _touchClickUseDispatched = false;
 +                ControlFocused = null;
 +                return true;
 +            }
 +
-+            control = _touchClickControl;
-+            relativePixel = _touchClickRelative;
-+            _touchClickControl = null;
++            relativePixel = control != null
++                ? pointerLocation.Position - control.GlobalPixelPosition
++                : _touchClickRelative;
 +        }
 +
 +        if (control == null || !control.VisibleInTree)
++        {
++            _touchClickUseDispatched = false;
++            if (!down)
++                ControlFocused = null;
 +            return false;
++        }
 +
 +        if (down)
 +        {
 +            _touchClickControl = control;
 +            _touchClickRelative = relativePixel;
++            _touchClickUseDispatched = false;
 +
 +            // A tap is a click as far as focus goes. The mouse path does this in
 +            // HandleCanFocusDown; touch dispatch skipped it, so a LineEdit (chat)
@@ -7645,14 +8403,10 @@ index 274aa2a..f700e47 100644
 +            // the bookkeeping the key binding path does for UIClick before dispatch.
 +            _touchDownPos = pointerLocation.Position;
 +            _touchLastPos = pointerLocation.Position;
++            _touchDragLastPos = pointerLocation.Position;
 +            _touchDownTarget = control;
 +            _activeScrollTarget = FindScrollable(control);
 +            _isTouchScrolling = false;
-+        }
-+        else
-+        {
-+            _activeScrollTarget = null;
-+            _touchDownTarget = null;
 +        }
 +
 +        var pointer = new ScreenCoordinates((Vector2) control.GlobalPixelPosition + relativePixel,
@@ -7666,10 +8420,34 @@ index 274aa2a..f700e47 100644
 +            relativePixel);
 +
 +        if (down)
++        {
 +            _doGuiInput(control, guiArgs, (c, ev) => c.KeyBindDown(ev));
++
++            // A real left click is both UIClick and the world Use binding. A tail of
++            // HUD controls (health doll, minimap, context-menu entries) listens to Use
++            // only, so raise it too unless the control already handled the click.
++            if (!guiArgs.Handled)
++            {
++                var useArgs = new GUIBoundKeyEventArgs(
++                    EngineKeyFunctions.Use,
++                    BoundKeyState.Down,
++                    pointer,
++                    true,
++                    relativePixel / control.UIScale,
++                    relativePixel);
++                _doGuiInput(control, useArgs, (c, ev) => c.KeyBindDown(ev));
++                _touchClickUseDispatched = true;
++            }
++        }
 +        else
 +        {
 +            _doGuiInput(control, guiArgs, (c, ev) => c.KeyBindUp(ev));
++
++            if (_touchClickUseDispatched)
++            {
++                _touchClickUseDispatched = false;
++                DispatchTouchUseUp(control, pointerLocation);
++            }
 +
 +            // Mirror HandleCanFocusUp: a released tap must not leave the keyboard
 +            // dispatch target on the control that was under the finger.
@@ -7677,6 +8455,7 @@ index 274aa2a..f700e47 100644
 +        }
 +        return true;
 +    }
++
  }
 diff --git a/Robust.Client/UserInterface/UserInterfaceManager.Layout.cs b/Robust.Client/UserInterface/UserInterfaceManager.Layout.cs
 index 32083c3..11715a9 100644
@@ -9526,6 +10305,37 @@ index 1c70a72..169752a 100644
          /// <summary>
          ///     Immediately reload ALL localizations from resources.
          /// </summary>
+diff --git a/Robust.Shared/Localization/LocalizationManager.Entity.cs b/Robust.Shared/Localization/LocalizationManager.Entity.cs
+index a50f54b..9a71822 100644
+--- a/Robust.Shared/Localization/LocalizationManager.Entity.cs
++++ b/Robust.Shared/Localization/LocalizationManager.Entity.cs
+@@ -56,11 +56,16 @@ namespace Robust.Shared.Localization
+             string? suffix = null;
+             Dictionary<string, string>? attributes = null;
+ 
++            var defaultLocId = $"ent-{prototypeId}";
++            string? lastCheckedLocId = null;
++
+             foreach (var prototype in _prototype.EnumerateParents<EntityPrototype>(prototypeId, true))
+             {
+-                var locId = prototype?.CustomLocalizationID ?? $"ent-{prototypeId}";
++                var locId = prototype.CustomLocalizationID ?? defaultLocId;
+ 
+-                if (TryGetMessage(locId, out var bundle, out var msg))
++                // A chain of concrete prototypes usually shares one locId, so retrying the same missing
++                // message for every parent is wasted work.
++                if (locId != lastCheckedLocId && TryGetMessage(locId, out var bundle, out var msg))
+                 {
+                     // Localization override exists.
+                     var msgAttrs = msg.Attributes;
+@@ -108,6 +113,7 @@ namespace Robust.Shared.Localization
+                         WriteWarningForErrs(allErrors, locId);
+                     }
+                 }
++                lastCheckedLocId = locId;
+ 
+                 name ??= prototype?.SetName;
+                 desc ??= prototype?.SetDesc;
 diff --git a/Robust.Shared/Localization/LocalizationManager.cs b/Robust.Shared/Localization/LocalizationManager.cs
 index 69e28e8..c6c1096 100644
 --- a/Robust.Shared/Localization/LocalizationManager.cs
@@ -10110,10 +10920,10 @@ index a75bfa0..2c8479a 100644
  #endif
  
 diff --git a/Robust.Shared/Prototypes/PrototypeManager.cs b/Robust.Shared/Prototypes/PrototypeManager.cs
-index 655994d..f82aa90 100644
+index 655994d..be46189 100644
 --- a/Robust.Shared/Prototypes/PrototypeManager.cs
 +++ b/Robust.Shared/Prototypes/PrototypeManager.cs
-@@ -249,14 +249,24 @@ namespace Robust.Shared.Prototypes
+@@ -249,14 +249,30 @@ namespace Robust.Shared.Prototypes
                  throw new InvalidOperationException("No prototypes have been loaded yet.");
              }
  
@@ -10124,11 +10934,17 @@ index 655994d..f82aa90 100644
 +                return (T)inst;
              }
 -            catch (KeyNotFoundException)
+-            {
++
++            // Declared prototypes that are not instantiated (abstract, or failed to read) are not
++            // fallback candidates: creating a synthetic one would pollute Instances and make
++            // EnumerateParents/UpdateCategories treat abstract parents as real prototypes.
++            if (kindData != null && IsDeclaredPrototype(kindData, id))
+                 throw new UnknownPrototypeException(id, typeof(T));
 +
 +            var fallback = CreateFallbackPrototype(typeof(T), id) as T;
 +            if (fallback != null)
-             {
--                throw new UnknownPrototypeException(id, typeof(T));
++            {
 +                if (kindData != null)
 +                {
 +                    kindData.UnfrozenInstances ??= kindData.Instances.ToDictionary();
@@ -10142,7 +10958,7 @@ index 655994d..f82aa90 100644
          }
  
          /// <inheritdoc />
-@@ -279,13 +289,100 @@ namespace Robust.Shared.Prototypes
+@@ -279,13 +295,108 @@ namespace Robust.Shared.Prototypes
                  throw new InvalidOperationException("No prototypes have been loaded yet.");
              }
  
@@ -10150,6 +10966,9 @@ index 655994d..f82aa90 100644
 +            {
 +                return inst;
 +            }
++
++            if (kindData != null && IsDeclaredPrototype(kindData, id))
++                throw new UnknownPrototypeException(id, kind);
 +
 +            var fallback = CreateFallbackPrototype(kind, id);
 +            if (fallback != null)
@@ -10164,6 +10983,11 @@ index 655994d..f82aa90 100644
 +            }
 +
 +            throw new UnknownPrototypeException(id, kind);
++        }
++
++        private static bool IsDeclaredPrototype(KindData kindData, string id)
++        {
++            return kindData.RawResults.ContainsKey(id) || kindData.Results.ContainsKey(id);
 +        }
 +
 +        private static void TrySetFallbackMember(object instance, Type kind, string propertyName, string fieldName, string value, BindingFlags flags)
@@ -10184,8 +11008,9 @@ index 655994d..f82aa90 100644
 +            if (kind.Name == "ColorPalettePrototype")
 +                return CreateFallbackColorPalette(kind, id);
 +
-+            try
-+            {
+             try
+             {
+-                return _kinds[kind].Instances[id];
 +                var instance = Activator.CreateInstance(kind);
 +                if (instance == null) return null;
 +
@@ -10206,9 +11031,11 @@ index 655994d..f82aa90 100644
 +
 +                Sawmill.Debug($"Created emergency fallback prototype {kind.Name} for '{id}'.");
 +                return (IPrototype)instance;
-+            }
+             }
+-            catch (KeyNotFoundException)
 +            catch (Exception ex)
-+            {
+             {
+-                throw new UnknownPrototypeException(id, kind);
 +                Sawmill.Error($"Failed to create fallback prototype {kind.Name} for '{id}': {ex}");
 +                return null;
 +            }
@@ -10216,9 +11043,8 @@ index 655994d..f82aa90 100644
 +
 +        private IPrototype? CreateFallbackColorPalette(Type kind, string id)
 +        {
-             try
-             {
--                return _kinds[kind].Instances[id];
++            try
++            {
 +                var instance = Activator.CreateInstance(kind);
 +                if (instance == null) return null;
 +
@@ -10236,17 +11062,15 @@ index 655994d..f82aa90 100644
 +
 +                Sawmill.Warning($"Created emergency fallback ColorPalettePrototype for '{id}' to prevent startup crash.");
 +                return (IPrototype)instance;
-             }
--            catch (KeyNotFoundException)
++            }
 +            catch (Exception ex)
-             {
--                throw new UnknownPrototypeException(id, kind);
++            {
 +                Sawmill.Error($"Failed to create emergency fallback ColorPalettePrototype for '{id}': {ex}");
 +                return null;
              }
          }
  
-@@ -701,6 +798,14 @@ namespace Robust.Shared.Prototypes
+@@ -701,6 +812,14 @@ namespace Robust.Shared.Prototypes
              }
              catch (Exception e)
              {
@@ -10261,7 +11085,7 @@ index 655994d..f82aa90 100644
                  if (throwOnReadFailure)
                      throw new PrototypeLoadException($"Failed reading {kind}({id})", e);
  
-@@ -709,6 +814,181 @@ namespace Robust.Shared.Prototypes
+@@ -709,6 +828,181 @@ namespace Robust.Shared.Prototypes
              }
          }
  
@@ -10443,7 +11267,7 @@ index 655994d..f82aa90 100644
          private async Task PushKindInheritance(Type kind, KindData data)
          {
              if (data.Inheritance is not { } tree)
-@@ -724,34 +1004,58 @@ namespace Robust.Shared.Prototypes
+@@ -724,34 +1018,58 @@ namespace Robust.Shared.Prototypes
  
              foreach (var root in tree.RootNodes)
              {
@@ -10515,7 +11339,7 @@ index 655994d..f82aa90 100644
                          }
                      }
  
-@@ -759,21 +1063,35 @@ namespace Robust.Shared.Prototypes
+@@ -759,21 +1077,35 @@ namespace Robust.Shared.Prototypes
                      {
                          foreach (var child in children)
                          {
@@ -10523,7 +11347,8 @@ index 655994d..f82aa90 100644
 -                            var val = Interlocked.Decrement(ref childDatum.CountParentsRemaining);
 -                            if (val == 0)
 +                            if (results.TryGetValue(child, out var childDatum))
-+                            {
+                             {
+-                                ThreadPool.QueueUserWorkItem(_ => { ProcessItem(child, childDatum); });
 +                                var val = Interlocked.Decrement(ref childDatum.CountParentsRemaining);
 +                                if (val == 0)
 +                                {
@@ -10531,8 +11356,7 @@ index 655994d..f82aa90 100644
 +                                }
 +                            }
 +                            else
-                             {
--                                ThreadPool.QueueUserWorkItem(_ => { ProcessItem(child, childDatum); });
++                            {
 +                                ThreadPool.QueueUserWorkItem(_ => { ProcessItem(child, null); });
                              }
                          }
@@ -10557,7 +11381,7 @@ index 655994d..f82aa90 100644
                      throw;
                  }
              }
-@@ -820,10 +1138,10 @@ namespace Robust.Shared.Prototypes
+@@ -820,10 +1152,10 @@ namespace Robust.Shared.Prototypes
          {
              if (!_kinds.TryGetValue(typeof(T), out var index))
              {
@@ -10570,20 +11394,30 @@ index 655994d..f82aa90 100644
          }
  
          /// <inheritdoc />
-@@ -867,12 +1185,25 @@ namespace Robust.Shared.Prototypes
+@@ -867,12 +1199,34 @@ namespace Robust.Shared.Prototypes
          /// <inheritdoc />
          public bool TryIndex(Type kind, string id, [NotNullWhen(true)] out IPrototype? prototype)
          {
 -            if (!_kinds.TryGetValue(kind, out var index))
 +            if (_kinds.TryGetValue(kind, out var index) && index.Instances.TryGetValue(id, out prototype))
-+            {
+             {
+-                throw new UnknownPrototypeException(id, kind);
 +                return true;
+             }
+ 
+-            return index.Instances.TryGetValue(id, out prototype);
++            // Abstract/uninstantiated prototypes declared by content must not be replaced by
++            // synthetic fallbacks. Upstream TryIndex returns false for them, and callers such as
++            // EnumerateParents/UpdateCategories rely on that to skip abstract parents.
++            if (index != null && IsDeclaredPrototype(index, id))
++            {
++                prototype = null;
++                return false;
 +            }
 +
 +            prototype = CreateFallbackPrototype(kind, id);
 +            if (prototype != null)
-             {
--                throw new UnknownPrototypeException(id, kind);
++            {
 +                if (index != null)
 +                {
 +                    index.UnfrozenInstances ??= index.Instances.ToDictionary();
@@ -10591,9 +11425,8 @@ index 655994d..f82aa90 100644
 +                    index.Instances = index.UnfrozenInstances.ToFrozenDictionary();
 +                }
 +                return true;
-             }
- 
--            return index.Instances.TryGetValue(id, out prototype);
++            }
++
 +            prototype = null;
 +            return false;
          }

@@ -2124,15 +2124,19 @@ public sealed class LauncherActivity : Activity
             ("drop", "DROP", 0.3278f, 0.5661f, 0.095f),
             ("pull", "PULL", 0.21f, 0.4795f, 0.095f),
             ("esc", "ESC", 0.0922f, 0.5661f, 0.095f),
-            ("run", "RUN", 0.5544f, 0.5661f, 0.09f),
+            ("combat", "COMBAT", 0.0922f, 0.34f, 0.095f),
+            ("run", "RUN", 0.5544f, 0.42f, 0.09f),
+            ("exam", "EXAM", 0.40f, 0.39f, 0.095f),
+            ("bag", "BAG", 0.47f, 0.5661f, 0.095f),
+            ("fire", "FIRE", 0.6722f, 0.5661f, 0.10f),
+            ("swing", "SWING", 0.79f, 0.4795f, 0.10f),
             ("z", "Z", 0.9078f, 0.5661f, 0.095f),
-            ("exam", "EXAM", 0.79f, 0.4795f, 0.095f),
-            ("bag", "BAG", 0.6722f, 0.5661f, 0.095f),
         };
 
         // Version of the saved layout. MigratePadLayout drops anything older, so
         // Save and Reset have to write this exact number.
-        public const int LayoutVersion = 7;
+        // 8: FIRE/SWING/COMBAT were added and RUN/EXAM/BAG moved to make room.
+        public const int LayoutVersion = 8;
 
         // One range for a saved radius and for the resize slider. The engine takes
         // the radius as is, so a value outside this range would show one size in the
@@ -2478,6 +2482,9 @@ public sealed class LauncherActivity : Activity
             "z" => Color.Argb(255, 0, 180, 216),
             "drop" => Color.Argb(255, 231, 76, 60),
             "bag" => Color.Argb(255, 26, 188, 156),
+            "fire" => Color.Argb(255, 231, 76, 60),
+            "swing" => Color.Argb(255, 230, 126, 34),
+            "combat" => Color.Argb(255, 192, 57, 43),
             _ => Color.Argb(255, 210, 210, 210),
         };
 
