@@ -102,6 +102,12 @@ index 0000000..e1028c9
 +  namespace `engine-probe` в сгенерированном Android Resource Designer.
 +- MainActivity ссылается только на public-типы движка (`EntityManager`, `IClyde`): `GameController`
 +  internal.
+diff --git a/Lidgren.Network/Lidgren.Network b/Lidgren.Network/Lidgren.Network
+--- a/Lidgren.Network/Lidgren.Network
++++ b/Lidgren.Network/Lidgren.Network
+@@ -1 +1 @@
+-Subproject commit 5c62ba0f57f5f4216b7287654dfb972a3fe7ea66
++Subproject commit 5c62ba0f57f5f4216b7287654dfb972a3fe7ea66-dirty
 diff --git a/MSBuild/Robust.DefineConstants.targets b/MSBuild/Robust.DefineConstants.targets
 index f67e982..46cb749 100644
 --- a/MSBuild/Robust.DefineConstants.targets
@@ -945,6 +951,72 @@ index 0000000..11b7219
 +    private static double PerfMs(long start) =>
 +        System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
 +}
+diff --git a/Robust.Client/GameController/GameController.RobustModules.cs b/Robust.Client/GameController/GameController.RobustModules.cs
+index 3aab543..afd2555 100644
+--- a/Robust.Client/GameController/GameController.RobustModules.cs
++++ b/Robust.Client/GameController/GameController.RobustModules.cs
+@@ -18,6 +18,18 @@ namespace Robust.Client
+                 switch (module)
+                 {
+                     case "Robust.Client.WebView":
++                        if (OperatingSystem.IsAndroid())
++                        {
++                            var localWv = Path.Combine(Path.GetDirectoryName(typeof(GameController).Assembly.Location) ?? "", "Robust.Client.WebView.dll");
++                            if (File.Exists(localWv))
++                            {
++                                LoadRobustWebView(DisplayMode.Headless);
++                                break;
++                            }
++
++                            _logger.Warning("Skipping optional module Robust.Client.WebView on Android.");
++                            break;
++                        }
+                         LoadRobustWebView(mode);
+                         break;
+                     default:
+@@ -25,6 +37,13 @@ namespace Robust.Client
+                         return;
+                 }
+             }
++
++            if (OperatingSystem.IsAndroid() && _webViewHook == null)
++            {
++                var localWv = Path.Combine(Path.GetDirectoryName(typeof(GameController).Assembly.Location) ?? "", "Robust.Client.WebView.dll");
++                if (File.Exists(localWv))
++                    LoadRobustWebView(DisplayMode.Headless);
++            }
+         }
+ 
+         private void LoadRobustWebView(GameController.DisplayMode mode)
+@@ -55,6 +74,28 @@ namespace Robust.Client
+             var envVar = Environment.GetEnvironmentVariable(envVarName);
+             if (string.IsNullOrEmpty(envVar))
+             {
++                if (OperatingSystem.IsAndroid())
++                {
++                    var engineDir = Path.GetDirectoryName(typeof(GameController).Assembly.Location) ?? "";
++                    var localModule = Path.Combine(engineDir, $"{moduleName}.dll");
++                    if (File.Exists(localModule))
++                    {
++                        var hostAlc = AssemblyLoadContext.GetLoadContext(typeof(GameController).Assembly) ?? alc;
++                        _modLoader.ExtraModuleLoaders += name =>
++                        {
++                            foreach (var assembly in hostAlc.Assemblies)
++                            {
++                                if (assembly.GetName().Name == name.Name)
++                                    return assembly;
++                            }
++
++                            var depPath = Path.Combine(engineDir, $"{name.Name}.dll");
++                            return File.Exists(depPath) ? hostAlc.LoadFromAssemblyPath(depPath) : null;
++                        };
++                        return hostAlc;
++                    }
++                }
++
+                 sawmill.Debug("Module {ModuleName} has no path override specified", moduleName);
+                 return alc;
+             }
 diff --git a/Robust.Client/GameController/GameController.Standalone.cs b/Robust.Client/GameController/GameController.Standalone.cs
 index de20f0e..b918ded 100644
 --- a/Robust.Client/GameController/GameController.Standalone.cs
@@ -967,10 +1039,10 @@ index de20f0e..b918ded 100644
  
              CleanupGameThread();
 diff --git a/Robust.Client/GameController/GameController.cs b/Robust.Client/GameController/GameController.cs
-index 60fabdc..f3612a6 100644
+index ec8dffa..faa0598 100644
 --- a/Robust.Client/GameController/GameController.cs
 +++ b/Robust.Client/GameController/GameController.cs
-@@ -265,7 +265,14 @@ namespace Robust.Client
+@@ -268,7 +268,14 @@ namespace Robust.Client
  
              if (_configurationManager.GetCVar(CVars.SysGCCollectStart))
              {
@@ -986,7 +1058,7 @@ index 60fabdc..f3612a6 100644
                  GC.Collect();
              }
  
-@@ -287,7 +294,9 @@ namespace Robust.Client
+@@ -290,7 +297,9 @@ namespace Robust.Client
              {
                  if (_mainLoop.Running)
                  {
@@ -996,7 +1068,7 @@ index 60fabdc..f3612a6 100644
                  }
              };
  
-@@ -295,8 +304,10 @@ namespace Robust.Client
+@@ -298,8 +307,10 @@ namespace Robust.Client
              {
                  if (_mainLoop.Running)
                  {
@@ -1007,7 +1079,7 @@ index 60fabdc..f3612a6 100644
                  }
              };
              _mainLoop.Input += (sender, args) =>
-@@ -311,10 +322,16 @@ namespace Robust.Client
+@@ -314,10 +325,16 @@ namespace Robust.Client
              {
                  if (_mainLoop.Running)
                  {
@@ -1024,7 +1096,7 @@ index 60fabdc..f3612a6 100644
              _configurationManager.OnValueChanged(CVars.DisplayMaxFPS, _ => UpdateVsyncConfig());
              _configurationManager.OnValueChanged(CVars.DisplayVSync, _ => UpdateVsyncConfig(), invokeImmediately: true);
  
-@@ -357,9 +374,81 @@ namespace Robust.Client
+@@ -360,9 +377,81 @@ namespace Robust.Client
                  return false;
              }
  
@@ -1106,7 +1178,7 @@ index 60fabdc..f3612a6 100644
          internal bool StartupSystemSplash(
              GameControllerOptions options,
              Func<ILogHandler>? logHandlerFactory,
-@@ -481,6 +570,7 @@ namespace Robust.Client
+@@ -484,6 +573,7 @@ namespace Robust.Client
              _clyde.KeyUp += KeyUp;
              _clyde.KeyDown += KeyDown;
              _clyde.MouseWheel += MouseWheel;
@@ -1114,7 +1186,7 @@ index 60fabdc..f3612a6 100644
              _clyde.CloseWindow += args =>
              {
                  if (args.Window == _clyde.MainWindow)
-@@ -657,6 +747,8 @@ namespace Robust.Client
+@@ -660,6 +750,8 @@ namespace Robust.Client
                  _clyde.FrameProcess(frameEventArgs);
              }
  
@@ -1172,10 +1244,10 @@ index a183d75..dafdf9a 100644
  
              private static Matrix3x2[] _rsiDirectionMatrices = new Matrix3x2[]
 diff --git a/Robust.Client/GameObjects/EntitySystems/SpriteSystem.LayerMap.cs b/Robust.Client/GameObjects/EntitySystems/SpriteSystem.LayerMap.cs
-index bdcfff2..5af186a 100644
+index 929e8f4..37ea810 100644
 --- a/Robust.Client/GameObjects/EntitySystems/SpriteSystem.LayerMap.cs
 +++ b/Robust.Client/GameObjects/EntitySystems/SpriteSystem.LayerMap.cs
-@@ -127,7 +127,7 @@ public sealed partial class SpriteSystem
+@@ -128,7 +128,7 @@ public sealed partial class SpriteSystem
              return true;
  
          if (logMissing)
@@ -1184,7 +1256,7 @@ index bdcfff2..5af186a 100644
  
          return false;
      }
-@@ -147,7 +147,7 @@ public sealed partial class SpriteSystem
+@@ -148,7 +148,7 @@ public sealed partial class SpriteSystem
              return true;
  
          if (logMissing)
@@ -1558,8 +1630,201 @@ index 029d12c..a2f1957 100644
          private sealed record DEventKeyUp(KeyEventArgs Args) : DEventBase;
  
          private sealed record DEventKeyDown(KeyEventArgs Args) : DEventBase;
+diff --git a/Robust.Client/Graphics/Clyde/Clyde.GLFeatures.cs b/Robust.Client/Graphics/Clyde/Clyde.GLFeatures.cs
+index ee3adda..3d2dc0a 100644
+--- a/Robust.Client/Graphics/Clyde/Clyde.GLFeatures.cs
++++ b/Robust.Client/Graphics/Clyde/Clyde.GLFeatures.cs
+@@ -19,6 +19,7 @@ namespace Robust.Client.Graphics.Clyde
+         private bool _hasGLTextureSwizzle;
+         private bool _hasGLSamplerObjects;
+         private bool _hasGLSrgb;
++        private bool _hasGLSrgbWriteControl;
+         private bool _hasGLPrimitiveRestart;
+         private bool _hasGLPrimitiveRestartFixedIndex;
+         private bool _hasGLReadFramebuffer;
+@@ -27,6 +28,8 @@ namespace Robust.Client.Graphics.Clyde
+         private bool _hasGLVertexArrayObject;
+         private bool _hasGLVertexArrayObjectOes;
+         private bool _hasGLFloatFramebuffers;
++        private bool _hasGLHalfFloatFramebuffers;
++        private RenderTargetColorFormat _lightMapColorFormat = RenderTargetColorFormat.Rgba8;
+         private bool _hasGLES3Shaders;
+         private bool HasGLAnyMapBuffer => _hasGLMapBuffer || _hasGLMapBufferRange || _hasGLMapBufferOes;
+         private bool _hasGLMapBuffer;
+@@ -85,6 +88,8 @@ namespace Robust.Client.Graphics.Clyde
+                 _hasGLPrimitiveRestart = true;
+                 _hasGLUniformBuffers = true;
+                 _hasGLFloatFramebuffers = true;
++                _hasGLHalfFloatFramebuffers = true;
++                _lightMapColorFormat = RenderTargetColorFormat.R11FG11FB10F;
+             }
+             else
+             {
+@@ -110,9 +115,56 @@ namespace Robust.Client.Graphics.Clyde
+                 CheckGLCap(ref _hasGLReadFramebuffer, "read_framebuffer", (3, 0));
+                 CheckGLCap(ref _hasGLPrimitiveRestartFixedIndex, "primitive_restart", (3, 0));
+                 CheckGLCap(ref _hasGLUniformBuffers, "uniform_buffers", (3, 0));
+-                CheckGLCap(ref _hasGLFloatFramebuffers, "float_framebuffers", (3, 2), "GL_EXT_color_buffer_float");
+                 CheckGLCap(ref _hasGLES3Shaders, "gles3_shaders", (3, 0));
+ 
++                // Float color buffers are NOT core in OpenGL ES 3.2; RG32F + linear filtering also needs
++                // GL_OES_texture_float_linear, otherwise sampling shadow/FOV maps returns (0,0,0,1) black.
++                var hasColorBufferFloat = extensions.Contains("GL_EXT_color_buffer_float");
++                var hasColorBufferHalfFloat = hasColorBufferFloat || extensions.Contains("GL_EXT_color_buffer_half_float");
++                var hasFloatLinear = extensions.Contains("GL_OES_texture_float_linear");
++                var hasHalfFloatLinear = CompareVersion(3, 0, major, minor) || extensions.Contains("GL_OES_texture_half_float_linear");
++
++                var blockFloatFbo = _cfg.GetCVar<bool>("display.ogl_block_float_framebuffers");
++                _hasGLFloatFramebuffers = !blockFloatFbo &&
++                                          hasColorBufferFloat &&
++                                          hasFloatLinear &&
++                                          ProbeFramebufferColorFormat(
++                                              PixelInternalFormat.Rg32f,
++                                              PixelFormat.Rg,
++                                              PixelType.Float,
++                                              depthStencil: true);
++
++                _hasGLHalfFloatFramebuffers = !blockFloatFbo &&
++                                              hasColorBufferHalfFloat &&
++                                              hasHalfFloatLinear &&
++                                              ProbeFramebufferColorFormat(
++                                                  PixelInternalFormat.Rgba16f,
++                                                  PixelFormat.Rgba,
++                                                  PixelType.Float,
++                                                  depthStencil: true);
++
++                if (!blockFloatFbo &&
++                    hasColorBufferFloat &&
++                    ProbeFramebufferColorFormat(
++                        PixelInternalFormat.R11fG11fB10f,
++                        PixelFormat.Rgb,
++                        PixelType.Float,
++                        depthStencil: true))
++                {
++                    _lightMapColorFormat = RenderTargetColorFormat.R11FG11FB10F;
++                }
++                else if (_hasGLHalfFloatFramebuffers)
++                {
++                    _lightMapColorFormat = RenderTargetColorFormat.Rgba16F;
++                }
++                else
++                {
++                    _lightMapColorFormat = RenderTargetColorFormat.Rgba8;
++                }
++
++                _sawmillOgl.Debug(
++                    $"  float_framebuffers: {_hasGLFloatFramebuffers} (extFloat={hasColorBufferFloat}, extHalf={hasColorBufferHalfFloat}, floatLin={hasFloatLinear}, lightFmt={_lightMapColorFormat}, blocked={blockFloatFbo})");
++
+                 if (major >= 3)
+                 {
+                     if (_glContext!.HasBrokenWindowSrgb)
+@@ -120,6 +172,20 @@ namespace Robust.Client.Graphics.Clyde
+                         _hasGLSrgb = false;
+                         _sawmillOgl.Debug("  sRGB: false (window broken sRGB)");
+                     }
++                    else if (System.OperatingSystem.IsAndroid())
++                    {
++                        var hasSrgbWriteControl = extensions.Contains("GL_EXT_sRGB_write_control");
++                        GL.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
++                        GL.GetFramebufferAttachmentParameter(
++                            FramebufferTarget.Framebuffer,
++                            (FramebufferAttachment) 0x0405, // GL_BACK
++                            (FramebufferParameterName) 0x8210, // GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING
++                            out int fbEnc);
++                        var fbErr = GL.GetError();
++                        _hasGLSrgb = fbErr == ErrorCode.NoError && fbEnc == 0x8C40; // GL_SRGB
++                        _hasGLSrgbWriteControl = hasSrgbWriteControl;
++                        _sawmillOgl.Debug($"  sRGB: {_hasGLSrgb} (android fbEnc=0x{fbEnc:X}, err={fbErr}, writeControl={hasSrgbWriteControl})");
++                    }
+                     else
+                     {
+                         _hasGLSrgb = true;
+@@ -226,5 +292,83 @@ namespace Robust.Client.Graphics.Clyde
+                 return new HashSet<string>(extensions.Split(' '));
+             }
+         }
++
++        private bool ProbeFramebufferColorFormat(
++            PixelInternalFormat internalFormat,
++            PixelFormat pixFormat,
++            PixelType pixType,
++            bool depthStencil)
++        {
++            while (GL.GetError() != ErrorCode.NoError) { }
++
++            var prevFbo = GL.GetInteger(GetPName.FramebufferBinding);
++            var fbo = 0;
++            var tex = 0;
++            var rbo = 0;
++
++            try
++            {
++                fbo = GL.GenFramebuffer();
++                GL.BindFramebuffer(FramebufferTarget.Framebuffer, fbo);
++
++                tex = GL.GenTexture();
++                GL.BindTexture(TextureTarget.Texture2D, tex);
++                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)All.Linear);
++                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)All.Linear);
++                GL.TexImage2D(TextureTarget.Texture2D, 0, internalFormat, 4, 4, 0, pixFormat, pixType, System.IntPtr.Zero);
++                if (GL.GetError() != ErrorCode.NoError)
++                    return false;
++
++                GL.FramebufferTexture2D(
++                    FramebufferTarget.Framebuffer,
++                    FramebufferAttachment.ColorAttachment0,
++                    TextureTarget.Texture2D,
++                    tex,
++                    0);
++                if (GL.GetError() != ErrorCode.NoError)
++                    return false;
++
++                if (depthStencil)
++                {
++                    rbo = GL.GenRenderbuffer();
++                    GL.BindRenderbuffer(RenderbufferTarget.Renderbuffer, rbo);
++                    GL.RenderbufferStorage(RenderbufferTarget.Renderbuffer, RenderbufferStorage.Depth24Stencil8, 4, 4);
++                    if (GL.GetError() != ErrorCode.NoError)
++                        return false;
++
++                    GL.FramebufferRenderbuffer(
++                        FramebufferTarget.Framebuffer,
++                        FramebufferAttachment.DepthAttachment,
++                        RenderbufferTarget.Renderbuffer,
++                        rbo);
++                    GL.FramebufferRenderbuffer(
++                        FramebufferTarget.Framebuffer,
++                        FramebufferAttachment.StencilAttachment,
++                        RenderbufferTarget.Renderbuffer,
++                        rbo);
++                    if (GL.GetError() != ErrorCode.NoError)
++                        return false;
++                }
++
++                var status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
++                return GL.GetError() == ErrorCode.NoError && status == FramebufferErrorCode.FramebufferComplete;
++            }
++            catch
++            {
++                return false;
++            }
++            finally
++            {
++                while (GL.GetError() != ErrorCode.NoError) { }
++                GL.BindFramebuffer(FramebufferTarget.Framebuffer, prevFbo);
++                if (rbo != 0)
++                    GL.DeleteRenderbuffer(rbo);
++                if (tex != 0)
++                    GL.DeleteTexture(tex);
++                if (fbo != 0)
++                    GL.DeleteFramebuffer(fbo);
++                while (GL.GetError() != ErrorCode.NoError) { }
++            }
++        }
+     }
+ }
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.HLR.cs b/Robust.Client/Graphics/Clyde/Clyde.HLR.cs
-index fbec054..2e704d2 100644
+index 5880d94..ca0aef9 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.HLR.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.HLR.cs
 @@ -461,6 +461,10 @@ namespace Robust.Client.Graphics.Clyde
@@ -1574,7 +1839,7 @@ index fbec054..2e704d2 100644
                  {
                      _postShaderEventEntries.Clear();
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs b/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs
-index 73cadae..93d9ade 100644
+index b640ebe..2400089 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.LightRendering.cs
 @@ -40,7 +40,12 @@ namespace Robust.Client.Graphics.Clyde
@@ -1646,7 +1911,7 @@ index 73cadae..93d9ade 100644
          }
  
          private void DrawFov(Viewport viewport, IEye eye)
-@@ -318,15 +343,30 @@ namespace Robust.Client.Graphics.Clyde
+@@ -317,15 +342,30 @@ namespace Robust.Client.Graphics.Clyde
              CheckGlError();
              if (_hasGLFloatFramebuffers)
              {
@@ -1680,7 +1945,7 @@ index 73cadae..93d9ade 100644
              CheckGlError();
  
              BindVertexArray(_occlusionVao.Handle);
-@@ -375,7 +415,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -373,7 +413,10 @@ namespace Robust.Client.Graphics.Clyde
                  (count, expandedBounds) = GetLightsToRender(mapId, worldBounds, worldAABB);
              }
  
@@ -1692,7 +1957,7 @@ index 73cadae..93d9ade 100644
  
              DrawFov(viewport, eye);
  
-@@ -387,6 +430,8 @@ namespace Robust.Client.Graphics.Clyde
+@@ -385,6 +428,8 @@ namespace Robust.Client.Graphics.Clyde
                  return;
              }
  
@@ -1701,7 +1966,7 @@ index 73cadae..93d9ade 100644
              using (DebugGroup("Draw shadow depth"))
              using (_prof.Group("Draw shadow depth"))
              {
-@@ -413,6 +458,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -411,6 +456,7 @@ namespace Robust.Client.Graphics.Clyde
  
                  FinalizeDepthDraw();
              }
@@ -1709,7 +1974,7 @@ index 73cadae..93d9ade 100644
  
              IsStencilling = true;
  
-@@ -453,8 +499,27 @@ namespace Robust.Client.Graphics.Clyde
+@@ -451,8 +497,27 @@ namespace Robust.Client.Graphics.Clyde
  
              ApplyLightingFovToBuffer(viewport, eye);
  
@@ -1739,7 +2004,7 @@ index 73cadae..93d9ade 100644
              lightShader.Use();
  
              SetupGlobalUniformsImmediate(lightShader, ShadowTexture);
-@@ -470,6 +535,21 @@ namespace Robust.Client.Graphics.Clyde
+@@ -468,6 +533,21 @@ namespace Robust.Client.Graphics.Clyde
              GL.StencilOp(TKStencilOp.Keep, TKStencilOp.Keep, TKStencilOp.Keep);
              CheckGlError();
  
@@ -1761,7 +2026,7 @@ index 73cadae..93d9ade 100644
              var lastRange = float.NaN;
              var lastPower = float.NaN;
              var lastColor = new Color(float.NaN, float.NaN, float.NaN, float.NaN);
-@@ -480,7 +560,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -478,7 +558,7 @@ namespace Robust.Client.Graphics.Clyde
  
              using (_prof.Group("Draw Lights"))
              {
@@ -1770,7 +2035,7 @@ index 73cadae..93d9ade 100644
                  {
                      ref var lightData = ref _lightsToRenderList[i];
                      var component = lightData.Light;
-@@ -570,14 +650,20 @@ namespace Robust.Client.Graphics.Clyde
+@@ -568,14 +648,20 @@ namespace Robust.Client.Graphics.Clyde
              if (_cfg.GetCVar(CVars.LightBlur))
                  BlurRenderTarget(viewport, viewport.LightRenderTarget, viewport.LightBlurTarget, eye, 14f);
  
@@ -1797,7 +2062,7 @@ index 73cadae..93d9ade 100644
              }
  
              BindRenderTargetFull(viewport.RenderTarget);
-@@ -601,7 +687,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -599,7 +685,7 @@ namespace Robust.Client.Graphics.Clyde
              ref var shadowCount = ref state.shadowCastingCount;
  
              // If there are too many lights, exit the query
@@ -1806,7 +2071,7 @@ index 73cadae..93d9ade 100644
                  return false;
  
              var (light, transform) = value;
-@@ -617,7 +703,9 @@ namespace Robust.Client.Graphics.Clyde
+@@ -615,7 +701,9 @@ namespace Robust.Client.Graphics.Clyde
              if (!circle.Intersects(state.worldAABB))
                  return true;
  
@@ -1817,7 +2082,7 @@ index 73cadae..93d9ade 100644
              {
                  // Shadow-casting lights embedded inside an occluder cannot work consistently.
                  // As such we just disable them! If you want light inside an occluder use non-shadow casting lights!
-@@ -662,6 +750,20 @@ namespace Robust.Client.Graphics.Clyde
+@@ -660,6 +748,20 @@ namespace Robust.Client.Graphics.Clyde
              }
          }
  
@@ -1838,7 +2103,7 @@ index 73cadae..93d9ade 100644
          private sealed class LightCapacityComparer : IComparer<LightRenderData>
          {
              public int Compare(LightRenderData x, LightRenderData y)
-@@ -680,6 +782,14 @@ namespace Robust.Client.Graphics.Clyde
+@@ -678,6 +780,14 @@ namespace Robust.Client.Graphics.Clyde
              }
          }
  
@@ -1853,7 +2118,7 @@ index 73cadae..93d9ade 100644
          private (int count, Box2 expandedBounds) GetLightsToRender(
              MapId map,
              in Box2Rotated worldBounds,
-@@ -696,7 +806,22 @@ namespace Robust.Client.Graphics.Clyde
+@@ -694,7 +804,22 @@ namespace Robust.Client.Graphics.Clyde
                  comp.Tree.QueryAabb(ref state, LightQuery, bounds);
              }
  
@@ -1877,7 +2142,7 @@ index 73cadae..93d9ade 100644
              {
                  // There are too many lights casting shadows to fit in the scene.
                  // This check must occur before occluder expansion, or else bad things happen.
-@@ -897,7 +1022,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -895,7 +1020,10 @@ namespace Robust.Client.Graphics.Clyde
              CalcScreenMatrices(viewport.Size, out var proj, out var view);
              SetProjViewBuffer(proj, view);
  
@@ -1889,7 +2154,7 @@ index 73cadae..93d9ade 100644
              shader.Use();
  
              SetupGlobalUniformsImmediate(shader, viewport.LightRenderTarget.Texture);
-@@ -958,7 +1086,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -956,7 +1084,10 @@ namespace Robust.Client.Graphics.Clyde
              CheckGlError();
              IsBlending = false;
  
@@ -1901,7 +2166,7 @@ index 73cadae..93d9ade 100644
              shader.Use();
  
              var tex = viewport.WallBleedIntermediateRenderTarget2.Texture;
-@@ -990,7 +1121,18 @@ namespace Robust.Client.Graphics.Clyde
+@@ -988,7 +1119,18 @@ namespace Robust.Client.Graphics.Clyde
  
              // Applies FOV to the final framebuffer.
  
@@ -1921,7 +2186,7 @@ index 73cadae..93d9ade 100644
              fovShader.Use();
  
              SetupGlobalUniformsImmediate(fovShader, FovTexture);
-@@ -1013,7 +1155,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1011,7 +1153,10 @@ namespace Robust.Client.Graphics.Clyde
          {
              // Applies FOV to the lighting framebuffer.
  
@@ -1933,7 +2198,7 @@ index 73cadae..93d9ade 100644
              fovShader.Use();
  
              SetupGlobalUniformsImmediate(fovShader, FovTexture);
-@@ -1585,6 +1730,7 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1583,6 +1728,7 @@ namespace Robust.Client.Graphics.Clyde
              _occluderRenderEntries.Clear();
              _occluderRenderVertices.Clear();
              _occluderRenderEdges.Clear();
@@ -1941,7 +2206,7 @@ index 73cadae..93d9ade 100644
              _occluderRenderSharedEdges.Clear();
  
              BuildFrameOccluderGeometry(map, expandedBounds, xforms);
-@@ -1703,46 +1849,58 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1704,46 +1850,58 @@ namespace Robust.Client.Graphics.Clyde
                              _occluderSharedBoundaryEdges,
                              _occluderBoundarySegments);
  
@@ -2032,7 +2297,7 @@ index 73cadae..93d9ade 100644
  
                  _occlusionMaskDataLength = imi;
  
-@@ -1945,6 +2103,14 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1946,6 +2104,14 @@ namespace Robust.Client.Graphics.Clyde
  
          private void MaxShadowcastingLightsChanged(int newValue)
          {
@@ -2047,7 +2312,7 @@ index 73cadae..93d9ade 100644
              _maxShadowcastingLights = newValue;
              DebugTools.Assert(_maxLights >= _maxShadowcastingLights);
  
-@@ -1957,8 +2123,8 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1958,8 +2124,8 @@ namespace Robust.Client.Graphics.Clyde
                  DeleteRenderTexture(_shadowRenderTarget.Handle);
              }
  
@@ -2058,7 +2323,7 @@ index 73cadae..93d9ade 100644
                  new RenderTargetFormatParameters(
                      _hasGLFloatFramebuffers ? RenderTargetColorFormat.RG32F : RenderTargetColorFormat.Rgba8, true),
                  new TextureSampleParameters { WrapMode = TextureWrapMode.Repeat, Filter = true },
-@@ -1972,13 +2138,20 @@ namespace Robust.Client.Graphics.Clyde
+@@ -1973,13 +2139,20 @@ namespace Robust.Client.Graphics.Clyde
  
          private void MaxOccludersChanged(int value)
          {
@@ -2854,11 +3119,119 @@ index 0000000..a95b98d
 +        // mobile-lightmap-cpu-core: end
 +    }
 +}
+diff --git a/Robust.Client/Graphics/Clyde/Clyde.RenderTargets.cs b/Robust.Client/Graphics/Clyde/Clyde.RenderTargets.cs
+index 2b920a4..a2d5c72 100644
+--- a/Robust.Client/Graphics/Clyde/Clyde.RenderTargets.cs
++++ b/Robust.Client/Graphics/Clyde/Clyde.RenderTargets.cs
+@@ -43,13 +43,10 @@ namespace Robust.Client.Graphics.Clyde
+ 
+         public IRenderTexture CreateLightRenderTarget(Vector2i size, string? name = null, bool depthStencil = true)
+         {
+-            var lightMapColorFormat = _hasGLFloatFramebuffers
+-                ? RTCF.R11FG11FB10F
+-                : RTCF.Rgba8;
+             var lightMapSampleParameters = new TextureSampleParameters { Filter = true };
+ 
+             return CreateRenderTarget(size,
+-                new RenderTargetFormatParameters(lightMapColorFormat, hasDepthStencil: depthStencil),
++                new RenderTargetFormatParameters(_lightMapColorFormat, hasDepthStencil: depthStencil),
+                 lightMapSampleParameters,
+                 name: name);
+         }
+@@ -89,13 +86,16 @@ namespace Robust.Client.Graphics.Clyde
+             var (width, height) = size;
+ 
+             ClydeTexture textureObject;
++            GLHandle colorTexture;
++            var colorFormat = format.ColorFormat;
+             GLHandle depthStencilBuffer = default;
+ 
+             var estPixSize = 0L;
+ 
+             // Color attachment.
+             {
+-                var texture = new GLHandle(GL.GenTexture());
++                colorTexture = new GLHandle(GL.GenTexture());
++                var texture = colorTexture;
+                 CheckGlError();
+ 
+                 GL.BindTexture(TextureTarget.Texture2D, texture.Handle);
+@@ -103,7 +103,6 @@ namespace Robust.Client.Graphics.Clyde
+ 
+                 ApplySampleParameters(sampleParameters);
+ 
+-                var colorFormat = format.ColorFormat;
+                 if ((!_hasGLSrgb) && (colorFormat == RTCF.Rgba8Srgb))
+                 {
+                     // If SRGB is not supported, switch formats.
+@@ -111,18 +110,29 @@ namespace Robust.Client.Graphics.Clyde
+                     // Note that a check is performed on the *original* format.
+                     colorFormat = RTCF.Rgba8;
+                 }
+-                // This isn't good
+                 if (!_hasGLFloatFramebuffers)
+                 {
+                     switch (colorFormat)
+                     {
+                         case RTCF.R32F:
+                         case RTCF.RG32F:
+-                        case RTCF.R11FG11FB10F:
+-                        case RTCF.Rgba16F:
+                             _sawmillOgl.Warning("The framebuffer {0} [{1}] is trying to be floating-point when that's not supported. Forcing Rgba8.", name == null ? "[unnamed]" : name, size);
+                             colorFormat = RTCF.Rgba8;
+                             break;
++                        case RTCF.R11FG11FB10F:
++                            if (_lightMapColorFormat != RTCF.R11FG11FB10F)
++                            {
++                                _sawmillOgl.Warning("The framebuffer {0} [{1}] is trying to use R11FG11FB10F when that's not supported. Using {2}.", name == null ? "[unnamed]" : name, size, _lightMapColorFormat);
++                                colorFormat = _lightMapColorFormat;
++                            }
++                            break;
++                        case RTCF.Rgba16F:
++                            if (!_hasGLHalfFloatFramebuffers)
++                            {
++                                _sawmillOgl.Warning("The framebuffer {0} [{1}] is trying to be half-float when that's not supported. Forcing Rgba8.", name == null ? "[unnamed]" : name, size);
++                                colorFormat = RTCF.Rgba8;
++                            }
++                            break;
+                     }
+                 }
+ 
+@@ -202,6 +212,29 @@ namespace Robust.Client.Graphics.Clyde
+             // This should always pass but OpenGL makes it easy to check for once so let's.
+             var status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
+             CheckGlError();
++            if (status != FramebufferErrorCode.FramebufferComplete)
++            {
++                _sawmillOgl.Error($"Framebuffer {name ?? "[unnamed]"} [{size}] format {colorFormat} incomplete: {status}");
++                if (colorFormat != RTCF.Rgba8 && !_isGLES2)
++                {
++                    GL.BindTexture(TextureTarget.Texture2D, colorTexture.Handle);
++                    GL.TexImage2D(TextureTarget.Texture2D, 0, PIF.Rgba8, width, height, 0, PF.Rgba, PT.UnsignedByte, IntPtr.Zero);
++                    if (!_isGLES)
++                    {
++                        GL.FramebufferTexture(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0,
++                            colorTexture.Handle, 0);
++                    }
++                    else
++                    {
++                        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0,
++                            TextureTarget.Texture2D, colorTexture.Handle, 0);
++                    }
++                    colorFormat = RTCF.Rgba8;
++                    status = GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer);
++                    CheckGlError();
++                    _sawmillOgl.Warning($"Framebuffer {name ?? "[unnamed]"} fallback Rgba8 status: {status}");
++                }
++            }
+             DebugTools.Assert(status == FramebufferErrorCode.FramebufferComplete,
+                 $"new framebuffer has bad status {status}");
+ 
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.Shaders.cs b/Robust.Client/Graphics/Clyde/Clyde.Shaders.cs
-index 1dc619d..8709c2e 100644
+index 4967bb3..9de4c07 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.Shaders.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.Shaders.cs
-@@ -212,7 +212,6 @@ namespace Robust.Client.Graphics.Clyde
+@@ -216,7 +216,6 @@ namespace Robust.Client.Graphics.Clyde
  
                      versionHeader += "#define NO_ARRAY_PRECISION\n";
                  }
@@ -2866,7 +3239,7 @@ index 1dc619d..8709c2e 100644
              }
  
              if (_hasGLStandardDerivatives)
-@@ -244,8 +243,17 @@ namespace Robust.Client.Graphics.Clyde
+@@ -248,8 +247,17 @@ namespace Robust.Client.Graphics.Clyde
              }
  
              var lib = includeLib ? _shaderLibrary : "";
@@ -2885,7 +3258,7 @@ index 1dc619d..8709c2e 100644
  
              try
              {
-@@ -255,9 +263,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -259,9 +267,10 @@ namespace Robust.Client.Graphics.Clyde
                  }
                  catch (ShaderCompilationException e)
                  {
@@ -2898,7 +3271,7 @@ index 1dc619d..8709c2e 100644
                  }
  
                  try
-@@ -266,9 +275,10 @@ namespace Robust.Client.Graphics.Clyde
+@@ -270,9 +279,10 @@ namespace Robust.Client.Graphics.Clyde
                  }
                  catch (ShaderCompilationException e)
                  {
@@ -2911,7 +3284,7 @@ index 1dc619d..8709c2e 100644
                  }
  
                  var program = new GLShaderProgram(this, name);
-@@ -282,8 +292,8 @@ namespace Robust.Client.Graphics.Clyde
+@@ -286,8 +296,8 @@ namespace Robust.Client.Graphics.Clyde
                  catch (ShaderCompilationException e)
                  {
                      program.Delete();
@@ -2923,7 +3296,7 @@ index 1dc619d..8709c2e 100644
  
                  return program;
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.Windowing.cs b/Robust.Client/Graphics/Clyde/Clyde.Windowing.cs
-index c77add4..221d034 100644
+index 787b9e4..0a7afb2 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.Windowing.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.Windowing.cs
 @@ -1,4 +1,4 @@
@@ -2953,7 +3326,7 @@ index 7c870c3..849c661 100644
              // I can't be bothered to tear down and set these threads up in a cvar change handler.
  
 diff --git a/Robust.Client/Graphics/Clyde/ClydeHeadless.cs b/Robust.Client/Graphics/Clyde/ClydeHeadless.cs
-index c0e01b4..081a540 100644
+index 06187e7..1a14ec7 100644
 --- a/Robust.Client/Graphics/Clyde/ClydeHeadless.cs
 +++ b/Robust.Client/Graphics/Clyde/ClydeHeadless.cs
 @@ -32,6 +32,18 @@ namespace Robust.Client.Graphics.Clyde
@@ -2994,7 +3367,7 @@ index 9f14125..16841d6 100644
  using System.Runtime.InteropServices;
  using System.Text;
 diff --git a/Robust.Client/Graphics/Clyde/GLContext/GLContextWindow.cs b/Robust.Client/Graphics/Clyde/GLContext/GLContextWindow.cs
-index 55b8bca..c2e6cec 100644
+index 4f1abd0..a137fea 100644
 --- a/Robust.Client/Graphics/Clyde/GLContext/GLContextWindow.cs
 +++ b/Robust.Client/Graphics/Clyde/GLContext/GLContextWindow.cs
 @@ -52,7 +52,7 @@ namespace Robust.Client.Graphics.Clyde
@@ -3007,7 +3380,7 @@ index 55b8bca..c2e6cec 100644
  
              public GLContextWindow(Clyde clyde) : base(clyde)
 diff --git a/Robust.Client/Graphics/Clyde/Shaders/base-default.vert b/Robust.Client/Graphics/Clyde/Shaders/base-default.vert
-index 35e2c40..429d408 100644
+index 62b3a40..c2986f3 100644
 --- a/Robust.Client/Graphics/Clyde/Shaders/base-default.vert
 +++ b/Robust.Client/Graphics/Clyde/Shaders/base-default.vert
 @@ -6,11 +6,11 @@
@@ -3028,7 +3401,7 @@ index 35e2c40..429d408 100644
  // Maybe we should merge these CPU side.
  // idk yet.
 diff --git a/Robust.Client/Graphics/Clyde/Shaders/base-raw.vert b/Robust.Client/Graphics/Clyde/Shaders/base-raw.vert
-index 5767744..b8d4e25 100644
+index ff275bc..8c01fe9 100644
 --- a/Robust.Client/Graphics/Clyde/Shaders/base-raw.vert
 +++ b/Robust.Client/Graphics/Clyde/Shaders/base-raw.vert
 @@ -6,9 +6,9 @@
@@ -3319,7 +3692,7 @@ index 1b6cdba..af2cb75 100644
  
  #if MACOS
 diff --git a/Robust.Client/Graphics/Clyde/Windowing/Sdl3.Window.cs b/Robust.Client/Graphics/Clyde/Windowing/Sdl3.Window.cs
-index 70fa5ed..fedecab 100644
+index 79cdf03..a92cb04 100644
 --- a/Robust.Client/Graphics/Clyde/Windowing/Sdl3.Window.cs
 +++ b/Robust.Client/Graphics/Clyde/Windowing/Sdl3.Window.cs
 @@ -1,4 +1,4 @@
@@ -3373,7 +3746,7 @@ index 70fa5ed..fedecab 100644
              return reg;
          }
  
-@@ -536,6 +545,25 @@ internal partial class Clyde
+@@ -541,6 +550,25 @@ internal partial class Clyde
              }
          }
  
@@ -3399,7 +3772,7 @@ index 70fa5ed..fedecab 100644
          public unsafe void WindowSwapBuffers(WindowReg window)
          {
              var reg = (Sdl3WindowReg)window;
-@@ -554,13 +582,12 @@ internal partial class Clyde
+@@ -559,13 +587,12 @@ internal partial class Clyde
              var dwmFlush = false;
              var swapInterval = 0;
  
@@ -3415,7 +3788,7 @@ index 70fa5ed..fedecab 100644
                  {
                      var curCtx = SDL.SDL_GL_GetCurrentContext();
                      var curWin = SDL.SDL_GL_GetCurrentWindow();
-@@ -579,13 +606,9 @@ internal partial class Clyde
+@@ -584,13 +611,9 @@ internal partial class Clyde
              SDL.SDL_GL_SwapWindow(windowPtr);
  
  #if WINDOWS
@@ -3431,7 +3804,7 @@ index 70fa5ed..fedecab 100644
  
                  SDL.SDL_GL_SetSwapInterval(swapInterval);
              }
-@@ -660,7 +683,23 @@ internal partial class Clyde
+@@ -672,7 +695,23 @@ internal partial class Clyde
  
          private static void WinThreadStartTextInput(CmdTextInputStart cmd)
          {
@@ -3455,7 +3828,7 @@ index 70fa5ed..fedecab 100644
          }
  
          public void TextInputStop(WindowReg reg)
-@@ -671,6 +710,10 @@ internal partial class Clyde
+@@ -683,6 +722,10 @@ internal partial class Clyde
          private static void WinThreadStopTextInput(CmdTextInputStop cmd)
          {
              SDL.SDL_StopTextInput(cmd.Window);
@@ -3466,7 +3839,7 @@ index 70fa5ed..fedecab 100644
          }
  
          public void ClipboardSetText(WindowReg mainWindow, string text)
-@@ -715,6 +758,11 @@ internal partial class Clyde
+@@ -727,6 +770,11 @@ internal partial class Clyde
                      return windowReg;
              }
  
@@ -3534,10 +3907,10 @@ index a02709b..5e27aa8 100644
              {
                  SDL.SDL_RemoveEventWatch(&EventWatch, (void*) GCHandle.ToIntPtr(_selfGCHandle));
 diff --git a/Robust.Client/Graphics/Drawing/DrawingHandleScreen.cs b/Robust.Client/Graphics/Drawing/DrawingHandleScreen.cs
-index a829bb9..1d752b5 100644
+index 707e9cb..b3c2760 100644
 --- a/Robust.Client/Graphics/Drawing/DrawingHandleScreen.cs
 +++ b/Robust.Client/Graphics/Drawing/DrawingHandleScreen.cs
-@@ -155,6 +155,9 @@ namespace Robust.Client.Graphics
+@@ -156,6 +156,9 @@ namespace Robust.Client.Graphics
          public Vector2 DrawString(Font font, Vector2 pos, string str)
              => DrawString(font, pos, str, Color.White);
  
@@ -3628,7 +4001,7 @@ index 87b3f7d..8f6f9f5 100644
  
              /// <summary>
 diff --git a/Robust.Client/Input/InputManager.cs b/Robust.Client/Input/InputManager.cs
-index 2ed826b..c0d1372 100644
+index 6c0c3c2..08063fe 100644
 --- a/Robust.Client/Input/InputManager.cs
 +++ b/Robust.Client/Input/InputManager.cs
 @@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
@@ -3946,7 +4319,7 @@ index ca60ad6..cdfd455 100644
  
              public IEnumerable<ResPath> FindFiles(ResPath path)
 diff --git a/Robust.Client/ResourceManagement/ResourceCache.Preload.cs b/Robust.Client/ResourceManagement/ResourceCache.Preload.cs
-index c025681..13d1751 100644
+index 13d9641..46f14dd 100644
 --- a/Robust.Client/ResourceManagement/ResourceCache.Preload.cs
 +++ b/Robust.Client/ResourceManagement/ResourceCache.Preload.cs
 @@ -18,6 +18,7 @@ using Robust.Shared.Graphics;
@@ -3957,18 +4330,20 @@ index c025681..13d1751 100644
  using SixLabors.ImageSharp;
  using SixLabors.ImageSharp.PixelFormats;
  
-@@ -39,14 +40,17 @@ namespace Robust.Client.ResourceManagement
+@@ -39,8 +40,11 @@ namespace Robust.Client.ResourceManagement
          {
              var sawmill = _logManager.GetSawmill("res.preload");
  
--            PreloadRsis(sawmill);
 +            // Both passes below filter the same /Textures/ listing; walk the directory tree once.
 +            var textureFiles = _manager.ContentFindFiles("/Textures/").ToArray();
 +
-+            PreloadRsis(sawmill, textureFiles);
+             if (_configurationManager.GetCVar(CVars.ResRsiPreloadingEnabled))
+-                PreloadRsis(sawmill);
++                PreloadRsis(sawmill, textureFiles);
+             else
+                 sawmill.Debug("Skipping RSI preloading due to CVar value.");
              if (!_configurationManager.GetCVar(CVars.ResTexturePreloadingEnabled))
-             {
-                 sawmill.Debug($"Skipping texture preloading due to CVar value.");
+@@ -49,7 +53,7 @@ namespace Robust.Client.ResourceManagement
                  return;
              }
  
@@ -3977,7 +4352,7 @@ index c025681..13d1751 100644
          }
  
          public void AddToDeserialize(SpriteComponent component)
-@@ -93,13 +97,13 @@ namespace Robust.Client.ResourceManagement
+@@ -99,13 +103,13 @@ namespace Robust.Client.ResourceManagement
  			}
          }
  
@@ -3993,7 +4368,7 @@ index c025681..13d1751 100644
                  // Skip PNG files inside RSIs.
                  .Where(p => p.Extension == "png" && !p.ToString().Contains(".rsi/") && !resList.ContainsKey(p))
                  .Select(p => new TextureResource.LoadStepData {Path = p})
-@@ -181,16 +185,16 @@ namespace Robust.Client.ResourceManagement
+@@ -187,16 +191,16 @@ namespace Robust.Client.ResourceManagement
                  sw.Elapsed);
          }
  
@@ -4014,7 +4389,7 @@ index c025681..13d1751 100644
                  .Select(c => c.WithExtension("rsi"));
  
 diff --git a/Robust.Client/Robust.Client.csproj b/Robust.Client/Robust.Client.csproj
-index a69bfe2..421af2c 100644
+index f687df5..a8e2f3c 100644
 --- a/Robust.Client/Robust.Client.csproj
 +++ b/Robust.Client/Robust.Client.csproj
 @@ -1,9 +1,9 @@
@@ -4134,10 +4509,10 @@ index 7aff690..5bafdfc 100644
              OnTextTyped?.Invoke(args);
          }
 diff --git a/Robust.Client/UserInterface/Controls/OutputPanel.cs b/Robust.Client/UserInterface/Controls/OutputPanel.cs
-index 2ea5853..bda3f02 100644
+index 30dc8e7..53740f5 100644
 --- a/Robust.Client/UserInterface/Controls/OutputPanel.cs
 +++ b/Robust.Client/UserInterface/Controls/OutputPanel.cs
-@@ -261,6 +261,12 @@ namespace Robust.Client.UserInterface.Controls
+@@ -269,6 +269,12 @@ namespace Robust.Client.UserInterface.Controls
              _scrollBar.ValueTarget -= _getScrollSpeed() * args.Delta.Y;
          }
  
@@ -7389,10 +7764,10 @@ index 32083c3..11715a9 100644
              }
              else if (control.PreviousArrange.HasValue)
 diff --git a/Robust.Client/UserInterface/UserInterfaceManager.cs b/Robust.Client/UserInterface/UserInterfaceManager.cs
-index 57c86c3..c61fa7f 100644
+index ce7af6a..69ea669 100644
 --- a/Robust.Client/UserInterface/UserInterfaceManager.cs
 +++ b/Robust.Client/UserInterface/UserInterfaceManager.cs
-@@ -52,6 +52,7 @@ namespace Robust.Client.UserInterface
+@@ -54,6 +54,7 @@ namespace Robust.Client.UserInterface
          [Dependency] private ILogManager _logManager = default!;
          [Dependency] private IRuntimeLog _runtime = default!;
          [Dependency] private IClipboardManager _clipboard = null!;
@@ -7400,7 +7775,7 @@ index 57c86c3..c61fa7f 100644
  
          private IAudioSource? _clickSource;
          private IAudioSource? _hoverSource;
-@@ -158,6 +159,8 @@ namespace Robust.Client.UserInterface
+@@ -168,6 +169,8 @@ namespace Robust.Client.UserInterface
          }
          private void _initializeCommon()
          {
@@ -7409,7 +7784,7 @@ index 57c86c3..c61fa7f 100644
              _sawmillUI = _logManager.GetSawmill("ui");
              ControlSawmill = _logManager.GetSawmill("ctrl");
  
-@@ -181,6 +184,17 @@ namespace Robust.Client.UserInterface
+@@ -191,6 +194,17 @@ namespace Robust.Client.UserInterface
              };
              RootControl.AddChild(StateRoot);
  
@@ -7542,10 +7917,10 @@ index 18703ca..43496a3 100644
  
  /// <summary>
 diff --git a/Robust.Shared/CVars.cs b/Robust.Shared/CVars.cs
-index 5267fc7..b7c1273 100644
+index 7425a15..649a4c9 100644
 --- a/Robust.Shared/CVars.cs
 +++ b/Robust.Shared/CVars.cs
-@@ -992,38 +992,53 @@ namespace Robust.Shared
+@@ -1014,38 +1014,53 @@ namespace Robust.Shared
          /// Maximum number of lights that the client will draw.
          /// </summary>
          public static readonly CVarDef<int> MaxLightCount =
@@ -7606,7 +7981,7 @@ index 5267fc7..b7c1273 100644
  
          /// <summary>
          /// Factor by which to blur the lighting framebuffer under <c>light.blur</c>.
-@@ -1204,7 +1219,7 @@ namespace Robust.Shared
+@@ -1226,7 +1241,7 @@ namespace Robust.Shared
          /// UI scale for all UI controls. If zero, this value is automatically calculated from the OS.
          /// </summary>
          public static readonly CVarDef<float> DisplayUIScale =
@@ -7615,7 +7990,7 @@ index 5267fc7..b7c1273 100644
  
          // Clyde related enums are in Clyde.Constants.cs.
  
-@@ -1357,6 +1372,71 @@ namespace Robust.Shared
+@@ -1379,6 +1394,71 @@ namespace Robust.Shared
          public static readonly CVarDef<bool> DisplayWin32Experience =
              CVarDef.Create("display.win32_experience", false, CVar.CLIENTONLY);
  
@@ -7933,6 +8308,117 @@ index 3ccce3e..3aa3a83 100644
  
          /// <summary>
          ///     Adds a directory to search inside of to the VFS. The directory is relative to
+diff --git a/Robust.Shared/ContentPack/ModLoader.cs b/Robust.Shared/ContentPack/ModLoader.cs
+index 42ee0a4..9c55914 100644
+--- a/Robust.Shared/ContentPack/ModLoader.cs
++++ b/Robust.Shared/ContentPack/ModLoader.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.IO;
+@@ -43,16 +43,43 @@ namespace Robust.Shared.ContentPack
+             remove => _extraModuleLoads.Remove(value);
+         }
+ 
++        private sealed class EngineContentLoadContext(string name, AssemblyLoadContext engineContext)
++            : AssemblyLoadContext(name)
++        {
++            protected override Assembly? Load(AssemblyName assemblyName)
++            {
++                if (assemblyName.Name?.StartsWith("Content.", StringComparison.Ordinal) == true)
++                    return null;
++
++                try
++                {
++                    return engineContext.LoadFromAssemblyName(assemblyName);
++                }
++                catch (FileNotFoundException)
++                {
++                    return null;
++                }
++            }
++        }
++
+         public ModLoader()
+         {
+             var id = Interlocked.Increment(ref _modLoaderId);
+-            _loadContext = new AssemblyLoadContext($"ModLoader-{id}");
++            var engineContext = GetLoadContextForEngine();
++            _loadContext = engineContext == AssemblyLoadContext.Default
++                ? new AssemblyLoadContext($"ModLoader-{id}")
++                : new EngineContentLoadContext($"ModLoader-{id}", engineContext);
+ 
+             _loadContext.Resolving += ResolvingAssembly;
+ 
+             AssemblyLoadContext.Default.Resolving += DefaultOnResolving;
+         }
+ 
++        private static AssemblyLoadContext GetLoadContextForEngine()
++        {
++            return AssemblyLoadContext.GetLoadContext(typeof(ModLoader).Assembly) ?? AssemblyLoadContext.Default;
++        }
++
+         public void SetUseLoadContext(bool useLoadContext)
+         {
+             _useLoadContext = useLoadContext;
+@@ -350,7 +377,7 @@ namespace Robust.Shared.ContentPack
+                     // Try main modules.
+                     foreach (var mod in Mods)
+                     {
+-                        if (mod.GameAssembly.FullName == name.FullName)
++                        if (mod.GameAssembly.FullName == name.FullName || mod.GameAssembly.GetName().Name == name.Name)
+                         {
+                             Sawmill.Verbose($"Found assembly in modloader ALC: {mod.GameAssembly}");
+                             return mod.GameAssembly;
+@@ -369,32 +396,27 @@ namespace Robust.Shared.ContentPack
+                     {
+                         foreach (var assembly in _sideModules)
+                         {
+-                            if (assembly.FullName == name.FullName)
++                            if (assembly.FullName == name.FullName || assembly.GetName().Name == name.Name)
+                             {
+                                 Sawmill.Verbose($"Found assembly in existing side modules: {assembly}");
+                                 return assembly;
+                             }
+                         }
+ 
+-                        // Try to resolve assemblies in the default AssemblyLoadContext.
+-                        // If we don't do this manually, the sideloading code below could load assemblies from content,
+-                        // even if Robust provides its own versions.
+-                        // This can lead to:
+-                        // * Multiple copies of the same assembly being loaded.
+-                        // * Mismatching versions of dependencies being loaded.
+-                        //   * e.g. Microsoft.Extensions.Primitives 6.0 with Microsoft.Extensions.DependencyInjection 7.0
+-                        //
+-                        // Now, to be clear, this is 100% an error in packaging. But it's also one that's really easy to make.
+-                        //
+-                        try
+-                        {
+-                            var defaultAssembly = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName(name.Name!));
+-                            Sawmill.Verbose($"Found assembly through default ALC (early): {defaultAssembly}");
+-                            return defaultAssembly;
+-                        }
+-                        catch
++                        // Try to resolve assemblies in the default AssemblyLoadContext, EXCEPT for Content.* modules
++                        // which on Android are bundled in the default ALC and must prefer mounted zip assemblies.
++                        if (name.Name != null && !name.Name.StartsWith("Content."))
+                         {
+-                             // Assume assembly not loadable from Robust's directory, proceed with loading from content.
++                            try
++                            {
++                                var defaultAssembly = GetLoadContextForEngine().LoadFromAssemblyName(name);
++                                Sawmill.Verbose($"Found assembly through default ALC (early): {defaultAssembly}");
++                                return defaultAssembly;
++                            }
++                            catch
++                            {
++                                 // Assume assembly not loadable from Robust's directory, proceed with loading from content.
++                            }
+                         }
+ 
+                         if (_res.TryContentFileRead($"/Assemblies/{name.Name}.dll", out var dll))
 diff --git a/Robust.Shared/ContentPack/PackLoader.cs b/Robust.Shared/ContentPack/PackLoader.cs
 index 2c3244b..bb2de49 100644
 --- a/Robust.Shared/ContentPack/PackLoader.cs
@@ -8173,8 +8659,95 @@ index b58f22e..ffa6293 100644
                  if (!path.Value.TryRelativeTo(prefix, out var relative))
                  {
                      continue;
+diff --git a/Robust.Shared/GameObjects/CompIdx.cs b/Robust.Shared/GameObjects/CompIdx.cs
+index 9e141a2..cf77ae1 100644
+--- a/Robust.Shared/GameObjects/CompIdx.cs
++++ b/Robust.Shared/GameObjects/CompIdx.cs
+@@ -1,4 +1,5 @@
+ ﻿using System;
++using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Diagnostics.CodeAnalysis;
+ using System.Reflection;
+@@ -15,15 +16,19 @@ public readonly struct CompIdx : IEquatable<CompIdx>
+     internal readonly bool Dense;
+     internal readonly int DenseIndex;
+ 
+-    internal static CompIdx Index<T>() => Store<T>.Index;
++    internal static CompIdx Index<T>() => OperatingSystem.IsAndroid()
++        ? new CompIdx(GetAndroidIndex(typeof(T)))
++        : Store<T>.Index;
+ 
+     internal static int ArrayIndex<T>() => Index<T>().Value;
+ 
+     internal static CompIdx GetIndex(Type type)
+     {
+-        return (CompIdx)typeof(Store<>)
+-            .MakeGenericType(type)
+-            .GetField(nameof(Store<int>.Index), BindingFlags.Static | BindingFlags.Public)!
++        if (OperatingSystem.IsAndroid())
++            return new CompIdx(GetAndroidIndex(type));
++
++        var storage = typeof(Store<>).MakeGenericType(type);
++        return (CompIdx)storage.GetField(nameof(Store<int>.Index), BindingFlags.Static | BindingFlags.Public)!
+             .GetValue(null)!;
+     }
+ 
+@@ -46,7 +51,7 @@ public readonly struct CompIdx : IEquatable<CompIdx>
+ 
+     internal static bool GetDense<T>()
+     {
+-        return Store<T>.Index.Dense;
++        return !OperatingSystem.IsAndroid() && Store<T>.Index.Dense;
+     }
+ 
+     internal static void SetDense<T>(bool dense, int index)
+@@ -55,19 +60,39 @@ public readonly struct CompIdx : IEquatable<CompIdx>
+     }
+ 
+     private static int _CompIdxMaster = -1;
++    private static readonly ConcurrentDictionary<Type, int> _androidIndices = new();
++    private static readonly object _androidIndexLock = new();
++
++    private static int GetAndroidIndex(Type type)
++    {
++        if (_androidIndices.TryGetValue(type, out var index))
++            return index;
++
++        lock (_androidIndexLock)
++        {
++            if (!_androidIndices.TryGetValue(type, out index))
++            {
++                index = Interlocked.Increment(ref _CompIdxMaster);
++                _androidIndices[type] = index;
++            }
++
++            return index;
++        }
++    }
+ 
+     static CompIdx()
+     {
+         // MetaData, Transform and Physics take the first indices just so we guarantee they start first.
+-        _ = Store<MetaDataComponent>.Index;
+-        _ = Store<TransformComponent>.Index;
+-        _ = Store<PhysicsComponent>.Index;
++        _ = Index<MetaDataComponent>();
++        _ = Index<TransformComponent>();
++        _ = Index<PhysicsComponent>();
+     }
+ 
+     private static class Store<T>
+     {
+         // ReSharper disable once StaticMemberInGenericType
+-        public static CompIdx Index = new(Interlocked.Increment(ref _CompIdxMaster));
++        public static readonly int TypeIndex = Interlocked.Increment(ref _CompIdxMaster);
++        public static CompIdx Index = new(TypeIndex);
+     }
+ 
+     internal CompIdx(int value)
 diff --git a/Robust.Shared/GameObjects/Component.cs b/Robust.Shared/GameObjects/Component.cs
-index e2679c7..84421b9 100644
+index 9a9882e..c7bf717 100644
 --- a/Robust.Shared/GameObjects/Component.cs
 +++ b/Robust.Shared/GameObjects/Component.cs
 @@ -27,6 +27,7 @@ namespace Robust.Shared.GameObjects
@@ -8202,10 +8775,10 @@ index e2679c7..84421b9 100644
          [ViewVariables]
          public bool Initialized => LifeStage >= ComponentLifeStage.Initializing;
 diff --git a/Robust.Shared/GameObjects/ComponentFactory.cs b/Robust.Shared/GameObjects/ComponentFactory.cs
-index 509cf09..7289da8 100644
+index 012ba19..c54388f 100644
 --- a/Robust.Shared/GameObjects/ComponentFactory.cs
 +++ b/Robust.Shared/GameObjects/ComponentFactory.cs
-@@ -484,18 +484,28 @@ namespace Robust.Shared.GameObjects
+@@ -496,18 +496,28 @@ namespace Robust.Shared.GameObjects
              var idxToType = _idxToType.ToDictionary();
              var ignored = _ignored.ToHashSet();
  
@@ -8257,7 +8830,7 @@ index b5d321f..23c44d2 100644
      /// Local-space convex polygon vertices.
      /// </summary>
 diff --git a/Robust.Shared/GameObjects/EntityEventBus.Common.cs b/Robust.Shared/GameObjects/EntityEventBus.Common.cs
-index b076d26..1d1026f 100644
+index 5f8159f..ab9d328 100644
 --- a/Robust.Shared/GameObjects/EntityEventBus.Common.cs
 +++ b/Robust.Shared/GameObjects/EntityEventBus.Common.cs
 @@ -1,4 +1,4 @@
@@ -8266,7 +8839,7 @@ index b076d26..1d1026f 100644
  using System.Collections.Frozen;
  using System.Collections.Generic;
  using System.Runtime.CompilerServices;
-@@ -62,13 +62,13 @@ internal sealed partial class EntityEventBus : IEventBus
+@@ -67,13 +67,13 @@ internal sealed partial class EntityEventBus : IEventBus
      private readonly List<Type> _childrenTypesTemp = [];
  
      [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -8283,42 +8856,120 @@ index b076d26..1d1026f 100644
      }
  
 diff --git a/Robust.Shared/GameObjects/EntityEventBus.Directed.cs b/Robust.Shared/GameObjects/EntityEventBus.Directed.cs
-index c67178f..6773795 100644
+index dbc98b7..43f9998 100644
 --- a/Robust.Shared/GameObjects/EntityEventBus.Directed.cs
 +++ b/Robust.Shared/GameObjects/EntityEventBus.Directed.cs
-@@ -199,7 +199,7 @@ namespace Robust.Shared.GameObjects
-         public void RaiseLocalEvent(EntityUid uid, object args, bool broadcast = false)
-         {
-             var type = args.GetType();
--            ref var unitRef = ref Unsafe.As<object, Unit>(ref args);
-+            ref var unitRef = ref ExtractUnitRef(ref args, type);
+@@ -2,6 +2,7 @@ using System;
+ using Arch.LowLevel.Jagged;
+ using System.Collections.Frozen;
+ using System.Collections.Generic;
++using System.Diagnostics.CodeAnalysis;
+ using System.Linq;
+ using System.Reflection;
+ using System.Runtime.CompilerServices;
+@@ -440,7 +441,7 @@ namespace Robust.Shared.GameObjects
+             if (_subscriptionLock)
+                 throw new InvalidOperationException("Subscription locked.");
  
-             RaiseLocalEventCore(uid, ref unitRef, type, broadcast);
-         }
-@@ -216,7 +216,7 @@ namespace Robust.Shared.GameObjects
-         public void RaiseLocalEvent(EntityUid uid, ref object args, bool broadcast = false)
-         {
-             var type = args.GetType();
--            ref var unitRef = ref Unsafe.As<object, Unit>(ref args);
-+            ref var unitRef = ref ExtractUnitRef(ref args, type);
+-            if (!_comFac.TryGetRegistration(compTypeObj, out _))
++            if (!_comFac.TryGetRegistration(compTypeObj, out var registration))
+             {
+                 if (IgnoreUnregisteredComponents)
+                     return;
+@@ -448,6 +449,9 @@ namespace Robust.Shared.GameObjects
+                 throw new InvalidOperationException($"Component is not a valid reference type: {compTypeObj.Name}");
+             }
  
-             RaiseLocalEventCore(uid, ref unitRef, type, broadcast);
++            if (OperatingSystem.IsAndroid())
++                compType = registration.Idx;
++
+             if (eventType.GetCustomAttribute<ComponentEventAttribute>() is { } attr)
+             {
+                 if (!_compEventSubsUnfrozen[compType.Value]!.TryAdd(eventType, handler))
+@@ -465,7 +469,7 @@ namespace Robust.Shared.GameObjects
+             }
+ 
+             var orderData = orderType == null ? null : CreateOrderingData(orderType, before, after);
+-            var reg = new DirectedRegistration(orderData, handler);
++            var reg = new DirectedRegistration(orderData, handler, compTypeObj);
+ 
+             if (!_eventSubsUnfrozen[compType.Value]!.TryAdd(eventType, reg))
+             {
+@@ -501,7 +505,7 @@ namespace Robust.Shared.GameObjects
          }
+ 
+         /// <param name="DenseIndex">Dense storage index of the component, or -1.</param>
+-        internal readonly record struct ArchetypeEventEntry(CompIdx Component, int DenseIndex, DirectedRegistration Registration);
++        internal sealed record ArchetypeEventEntry(CompIdx Component, int DenseIndex, DirectedRegistration Registration);
+ 
+         /// <summary>
+         /// All directed events handled on an archetype with their handlers in order.
+@@ -571,7 +575,7 @@ namespace Robust.Shared.GameObjects
+             // Components are fetched per handler: removed ones are skipped, added ones aren't raised on.
+             foreach (var entry in entries)
+             {
+-                if (_entMan.TryGetComponentForEvent(euid, entry.Component, entry.DenseIndex, out var comp))
++                if (TryGetDirectedComponent(euid, entry, out var comp))
+                     entry.Registration.Handler(euid, comp, ref args);
+             }
+         }
+@@ -594,7 +598,7 @@ namespace Robust.Shared.GameObjects
+                 if (j >= broadcast.Length || (i < directed.Length && directed[i].Registration.Order <= broadcast[j].Order))
+                 {
+                     var entry = directed[i++];
+-                    if (_entMan.TryGetComponentForEvent(euid, entry.Component, entry.DenseIndex, out var comp))
++                    if (TryGetDirectedComponent(euid, entry, out var comp))
+                         entry.Registration.Handler(euid, comp, ref args);
+                     continue;
+                 }
+@@ -605,6 +609,14 @@ namespace Robust.Shared.GameObjects
+             }
+         }
+ 
++        private bool TryGetDirectedComponent(EntityUid uid, ArchetypeEventEntry entry,
++            [NotNullWhen(true)] out IComponent? component)
++        {
++            return OperatingSystem.IsAndroid()
++                ? _entMan.TryGetComponent(uid, entry.Registration.ComponentType, out component)
++                : _entMan.TryGetComponentForEvent(uid, entry.Component, entry.DenseIndex, out component);
++        }
++
+         public void ClearSubscriptions()
+         {
+             _subscriptionLock = false;
+@@ -641,10 +653,11 @@ namespace Robust.Shared.GameObjects
+             _eventSubsInv = null!;
+         }
+ 
+-        internal sealed class DirectedRegistration(OrderingData? ordering, DirectedEventHandler handler)
++        internal sealed class DirectedRegistration(OrderingData? ordering, DirectedEventHandler handler, Type componentType)
+             : OrderedRegistration(ordering)
+         {
+             public readonly DirectedEventHandler Handler = handler;
++            public readonly Type ComponentType = componentType;
+ 
+             public void SetOrder(int order)
+             {
 diff --git a/Robust.Shared/GameObjects/EntityEvents.cs b/Robust.Shared/GameObjects/EntityEvents.cs
-index 6e246f5..0e98799 100644
+index 1c7759d..9bf31d5 100644
 --- a/Robust.Shared/GameObjects/EntityEvents.cs
 +++ b/Robust.Shared/GameObjects/EntityEvents.cs
-@@ -51,7 +51,7 @@ namespace Robust.Shared.GameObjects
-         public ICommonSession SenderSession { get; }
-     }
+@@ -70,11 +70,11 @@ public interface ICancellableEvent
+     public void Cancel() => Cancelled = true;
  
--    internal readonly struct EntitySessionMessage<T>
-+    internal sealed class EntitySessionMessage<T>
-     {
-         public EntitySessionMessage(EntitySessionEventArgs eventArgs, T message)
-         {
+     /// <summary>
+-    ///     Uncancels the event.
++    ///     Uncancels the event. Don't call this unless you know what you're doing.
+     /// </summary>
+     public void Uncancel() => Cancelled = false;
+ }
+ 
+ public readonly record struct EntitySessionEventArgs(ICommonSession SenderSession);
+ 
+-internal readonly record struct EntitySessionMessage<T>(EntitySessionEventArgs EventArgs, T Message);
++internal sealed record EntitySessionMessage<T>(EntitySessionEventArgs EventArgs, T Message);
 diff --git a/Robust.Shared/GameObjects/EntityManager.ComponentDeltas.cs b/Robust.Shared/GameObjects/EntityManager.ComponentDeltas.cs
-index 08660cd..c956131 100644
+index e5bff1c..956563f 100644
 --- a/Robust.Shared/GameObjects/EntityManager.ComponentDeltas.cs
 +++ b/Robust.Shared/GameObjects/EntityManager.ComponentDeltas.cs
 @@ -30,6 +30,12 @@ public abstract partial class EntityManager
@@ -8334,7 +8985,7 @@ index 08660cd..c956131 100644
      public void DirtyField(EntityUid uid, IComponentDelta comp, string fieldName, MetaDataComponent? metadata = null)
      {
          var compReg = ComponentFactory.GetRegistration(comp);
-@@ -87,6 +93,16 @@ public abstract partial class EntityManager
+@@ -204,6 +210,16 @@ public abstract partial class EntityManager
  /// </summary>
  public partial interface IComponentDelta : IComponent
  {
@@ -8804,7 +9455,7 @@ index 8e53bf3..0376646 100644
  
              lock (IsHasDependenciesSafe)
 diff --git a/Robust.Shared/IoC/IHasDependencies.cs b/Robust.Shared/IoC/IHasDependencies.cs
-index f0852e0..c2d0b39 100644
+index 1217eba..5c3b8ea 100644
 --- a/Robust.Shared/IoC/IHasDependencies.cs
 +++ b/Robust.Shared/IoC/IHasDependencies.cs
 @@ -1,4 +1,4 @@
@@ -8814,7 +9465,7 @@ index f0852e0..c2d0b39 100644
  
  namespace Robust.Shared.IoC;
 @@ -18,13 +18,35 @@ namespace Robust.Shared.IoC;
- [NotContentImplementable]
+ [NotContentImplementable(false)]
  public interface IHasDependencies
  {
 +    /// <summary>
@@ -9194,6 +9845,110 @@ index ea2250e..a86a98e 100644
      {
          NetUserId? UserId { get; set; }
          string? Server { get; set; }
+diff --git a/Robust.Shared/Network/HappyEyeballsHttp.cs b/Robust.Shared/Network/HappyEyeballsHttp.cs
+index 8f0e906..4f0d90c 100644
+--- a/Robust.Shared/Network/HappyEyeballsHttp.cs
++++ b/Robust.Shared/Network/HappyEyeballsHttp.cs
+@@ -128,19 +128,67 @@ internal static class HappyEyeballsHttp
+         if (IPAddress.TryParse(endPoint.Host, out var ip))
+             return [ip];
+ 
++        if (OperatingSystem.IsAndroid())
++        {
++            var addresses = await Dns.GetHostAddressesAsync(endPoint.Host, cancel)
++                .WaitAsync(TimeSpan.FromSeconds(4), cancel)
++                .ConfigureAwait(false);
++            return ExpandNat64Addresses(addresses);
++        }
++
+         var entry = await Dns.GetHostEntryAsync(endPoint.Host, cancel).ConfigureAwait(false);
+         return entry.AddressList;
+     }
+ 
+-    private static IPAddress[] SortInterleaved(IPAddress[] addresses)
++    private static IPAddress[] ExpandNat64Addresses(IPAddress[] addresses)
+     {
+-        // Interleave returned addresses so that they are IPv6 -> IPv4 -> IPv6 -> IPv4.
+-        // Assuming we have multiple addresses of the same type that is.
+-        // As described in the RFC.
++        var list = new List<IPAddress>(addresses.Length);
++        var hasNat64 = false;
++        foreach (var addr in addresses)
++        {
++            if (addr.AddressFamily == AddressFamily.InterNetworkV6)
++            {
++                var bytes = addr.GetAddressBytes();
++                if (bytes.Length == 16 &&
++                    bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b &&
++                    bytes[4] == 0x00 && bytes[5] == 0x00 && bytes[6] == 0x00 && bytes[7] == 0x00 &&
++                    bytes[8] == 0x00 && bytes[9] == 0x00 && bytes[10] == 0x00 && bytes[11] == 0x00)
++                {
++                    hasNat64 = true;
++                    var ipv4 = new IPAddress(new ReadOnlySpan<byte>(bytes, 12, 4));
++                    if (!list.Contains(ipv4))
++                        list.Add(ipv4);
++                }
++            }
+ 
++            if (!list.Contains(addr))
++                list.Add(addr);
++        }
++
++        // Keep native/extracted IPv4 ahead of NAT64 fallback on Android.
++        if (hasNat64 && list.Any(a => a.AddressFamily == AddressFamily.InterNetwork))
++            return list.Where(a => a.AddressFamily == AddressFamily.InterNetwork).ToArray();
++
++        return list.ToArray();
++    }
++
++    private static IPAddress[] SortInterleaved(IPAddress[] addresses)
++    {
+         var ipv6 = addresses.Where(x => x.AddressFamily == AddressFamily.InterNetworkV6).ToArray();
+         var ipv4 = addresses.Where(x => x.AddressFamily == AddressFamily.InterNetwork).ToArray();
+ 
++        if (OperatingSystem.IsAndroid() && ipv4.Length > 0)
++        {
++            // Android mobile/VPN/emulator networks often have broken IPv6/TLS paths; prefer IPv4 first.
++            var ordered = new IPAddress[ipv4.Length + ipv6.Length];
++            ipv4.CopyTo(ordered, 0);
++            ipv6.CopyTo(ordered, ipv4.Length);
++            return ordered;
++        }
++
++        // Interleave returned addresses so that they are IPv6 -> IPv4 -> IPv6 -> IPv4.
++        // Assuming we have multiple addresses of the same type that is.
++        // As described in the RFC.
+         var commonLength = Math.Min(ipv6.Length, ipv4.Length);
+ 
+         var result = new IPAddress[addresses.Length];
+diff --git a/Robust.Shared/Network/HttpClientHolder.cs b/Robust.Shared/Network/HttpClientHolder.cs
+index 4262581..428c33f 100644
+--- a/Robust.Shared/Network/HttpClientHolder.cs
++++ b/Robust.Shared/Network/HttpClientHolder.cs
+@@ -1,4 +1,5 @@
+-﻿using System.Net.Http;
++﻿using System;
++using System.Net.Http;
+ using Robust.Shared.Utility;
+ 
+ namespace Robust.Shared.Network;
+@@ -32,7 +33,15 @@ internal sealed class HttpClientHolder : IHttpClientHolder
+ 
+     public HttpClientHolder()
+     {
+-        Client = new HttpClient(HappyEyeballsHttp.CreateHttpHandler());
++        if (OperatingSystem.IsAndroid() &&
++            AppDomain.CurrentDomain.GetData("SS14_ANDROID_HTTP_HANDLER") is Func<HttpMessageHandler> handlerFactory)
++        {
++            Client = new HttpClient(handlerFactory());
++        }
++        else
++        {
++            Client = new HttpClient(HappyEyeballsHttp.CreateHttpHandler());
++        }
+         HttpClientUserAgent.AddUserAgent(Client);
+     }
+ }
 diff --git a/Robust.Shared/Network/NetManager.ClientConnect.cs b/Robust.Shared/Network/NetManager.ClientConnect.cs
 index 40e3dbf..ef4906b 100644
 --- a/Robust.Shared/Network/NetManager.ClientConnect.cs
@@ -9239,10 +9994,10 @@ index 40e3dbf..ef4906b 100644
                  request.Headers.Authorization = new AuthenticationHeaderValue("SS14Auth", authToken);
                  var joinResp = await _http.Client.SendAsync(request, cancel);
 diff --git a/Robust.Shared/Network/NetManager.cs b/Robust.Shared/Network/NetManager.cs
-index 63a11b6..315f3eb 100644
+index 274afd8..d1465e3 100644
 --- a/Robust.Shared/Network/NetManager.cs
 +++ b/Robust.Shared/Network/NetManager.cs
-@@ -1136,15 +1136,17 @@ namespace Robust.Shared.Network
+@@ -1140,15 +1140,17 @@ namespace Robust.Shared.Network
              }
              catch (InvalidCastException ice)
              {
@@ -9355,10 +10110,10 @@ index a75bfa0..2c8479a 100644
  #endif
  
 diff --git a/Robust.Shared/Prototypes/PrototypeManager.cs b/Robust.Shared/Prototypes/PrototypeManager.cs
-index 64d2669..1e8c141 100644
+index 655994d..f82aa90 100644
 --- a/Robust.Shared/Prototypes/PrototypeManager.cs
 +++ b/Robust.Shared/Prototypes/PrototypeManager.cs
-@@ -251,14 +251,24 @@ namespace Robust.Shared.Prototypes
+@@ -249,14 +249,24 @@ namespace Robust.Shared.Prototypes
                  throw new InvalidOperationException("No prototypes have been loaded yet.");
              }
  
@@ -9387,7 +10142,7 @@ index 64d2669..1e8c141 100644
          }
  
          /// <inheritdoc />
-@@ -281,13 +291,100 @@ namespace Robust.Shared.Prototypes
+@@ -279,13 +289,100 @@ namespace Robust.Shared.Prototypes
                  throw new InvalidOperationException("No prototypes have been loaded yet.");
              }
  
@@ -9429,9 +10184,8 @@ index 64d2669..1e8c141 100644
 +            if (kind.Name == "ColorPalettePrototype")
 +                return CreateFallbackColorPalette(kind, id);
 +
-             try
-             {
--                return _kinds[kind].Instances[id];
++            try
++            {
 +                var instance = Activator.CreateInstance(kind);
 +                if (instance == null) return null;
 +
@@ -9452,11 +10206,9 @@ index 64d2669..1e8c141 100644
 +
 +                Sawmill.Debug($"Created emergency fallback prototype {kind.Name} for '{id}'.");
 +                return (IPrototype)instance;
-             }
--            catch (KeyNotFoundException)
++            }
 +            catch (Exception ex)
-             {
--                throw new UnknownPrototypeException(id, kind);
++            {
 +                Sawmill.Error($"Failed to create fallback prototype {kind.Name} for '{id}': {ex}");
 +                return null;
 +            }
@@ -9464,8 +10216,9 @@ index 64d2669..1e8c141 100644
 +
 +        private IPrototype? CreateFallbackColorPalette(Type kind, string id)
 +        {
-+            try
-+            {
+             try
+             {
+-                return _kinds[kind].Instances[id];
 +                var instance = Activator.CreateInstance(kind);
 +                if (instance == null) return null;
 +
@@ -9483,23 +10236,17 @@ index 64d2669..1e8c141 100644
 +
 +                Sawmill.Warning($"Created emergency fallback ColorPalettePrototype for '{id}' to prevent startup crash.");
 +                return (IPrototype)instance;
-+            }
+             }
+-            catch (KeyNotFoundException)
 +            catch (Exception ex)
-+            {
+             {
+-                throw new UnknownPrototypeException(id, kind);
 +                Sawmill.Error($"Failed to create emergency fallback ColorPalettePrototype for '{id}': {ex}");
 +                return null;
              }
          }
  
-@@ -580,6 +677,7 @@ namespace Robust.Shared.Prototypes
-             }
- 
-             UpdateCategories();
-+
-         }
- 
-         private void InstantiateKinds(KindData[] kinds, Dictionary<Type, Task> inheritanceTasks)
-@@ -679,6 +777,14 @@ namespace Robust.Shared.Prototypes
+@@ -701,6 +798,14 @@ namespace Robust.Shared.Prototypes
              }
              catch (Exception e)
              {
@@ -9514,7 +10261,7 @@ index 64d2669..1e8c141 100644
                  if (throwOnReadFailure)
                      throw new PrototypeLoadException($"Failed reading {kind}({id})", e);
  
-@@ -687,6 +793,181 @@ namespace Robust.Shared.Prototypes
+@@ -709,6 +814,181 @@ namespace Robust.Shared.Prototypes
              }
          }
  
@@ -9696,7 +10443,7 @@ index 64d2669..1e8c141 100644
          private async Task PushKindInheritance(Type kind, KindData data)
          {
              if (data.Inheritance is not { } tree)
-@@ -702,34 +983,58 @@ namespace Robust.Shared.Prototypes
+@@ -724,34 +1004,58 @@ namespace Robust.Shared.Prototypes
  
              foreach (var root in tree.RootNodes)
              {
@@ -9768,7 +10515,7 @@ index 64d2669..1e8c141 100644
                          }
                      }
  
-@@ -737,21 +1042,35 @@ namespace Robust.Shared.Prototypes
+@@ -759,21 +1063,35 @@ namespace Robust.Shared.Prototypes
                      {
                          foreach (var child in children)
                          {
@@ -9810,7 +10557,7 @@ index 64d2669..1e8c141 100644
                      throw;
                  }
              }
-@@ -798,10 +1117,10 @@ namespace Robust.Shared.Prototypes
+@@ -820,10 +1138,10 @@ namespace Robust.Shared.Prototypes
          {
              if (!_kinds.TryGetValue(typeof(T), out var index))
              {
@@ -9823,7 +10570,7 @@ index 64d2669..1e8c141 100644
          }
  
          /// <inheritdoc />
-@@ -845,12 +1164,25 @@ namespace Robust.Shared.Prototypes
+@@ -867,12 +1185,25 @@ namespace Robust.Shared.Prototypes
          /// <inheritdoc />
          public bool TryIndex(Type kind, string id, [NotNullWhen(true)] out IPrototype? prototype)
          {
@@ -9853,7 +10600,7 @@ index 64d2669..1e8c141 100644
  
  
 diff --git a/Robust.Shared/Reflection/ReflectionManager.cs b/Robust.Shared/Reflection/ReflectionManager.cs
-index 0d7fedf..429a455 100644
+index 4a0c03c..580473f 100644
 --- a/Robust.Shared/Reflection/ReflectionManager.cs
 +++ b/Robust.Shared/Reflection/ReflectionManager.cs
 @@ -76,7 +76,18 @@ namespace Robust.Shared.Reflection
@@ -9921,7 +10668,7 @@ index 0d7fedf..429a455 100644
  
              var toAdd = new HashSet<Type>();
 @@ -394,7 +424,10 @@ namespace Robust.Shared.Reflection
-                         if (!TypeNameMatchesEnumReference(@enum.FullName!, typeName))
+                         if (!TypeNameMatchesLoose(@enum.FullName!, typeName))
                              continue;
  
 -                        var e = (Enum)Enum.Parse(@enum, value);
@@ -9933,7 +10680,7 @@ index 0d7fedf..429a455 100644
                              r != _reverseEnumCache[e])
                          {
 diff --git a/Robust.Shared/Serialization/ISerializationGenerated.cs b/Robust.Shared/Serialization/ISerializationGenerated.cs
-index 7cb0fd3..e90de90 100644
+index 0fa619e..9c65d4c 100644
 --- a/Robust.Shared/Serialization/ISerializationGenerated.cs
 +++ b/Robust.Shared/Serialization/ISerializationGenerated.cs
 @@ -1,4 +1,4 @@
@@ -9966,9 +10713,9 @@ index 7cb0fd3..e90de90 100644
 +        Copy(ref target, serialization, hookCtx, context);
 +    }
 +
-     /// <seealso cref="ISerializationManager.Read"/>
-     [Obsolete("Use ISerializationManager.Read instead")]
-     static virtual void Read(
+     /// <seealso cref="ISerializationManager.CopyTo"/>
+     [Obsolete("Use ISerializationManager.CopyTo instead")]
+     static virtual void CopyObj(
 diff --git a/Robust.Shared/Serialization/Manager/Attributes/ValidatePrototypeIdAttribute.cs b/Robust.Shared/Serialization/Manager/Attributes/ValidatePrototypeIdAttribute.cs
 new file mode 100644
 index 0000000..fb17514
@@ -9989,6 +10736,71 @@ index 0000000..fb17514
 +public sealed class ValidatePrototypeIdAttribute<T> : Attribute where T : IPrototype
 +{
 +}
+diff --git a/Robust.Shared/Serialization/Manager/SerializationManager.Composition.cs b/Robust.Shared/Serialization/Manager/SerializationManager.Composition.cs
+index 9893dcb..22c99fb 100644
+--- a/Robust.Shared/Serialization/Manager/SerializationManager.Composition.cs
++++ b/Robust.Shared/Serialization/Manager/SerializationManager.Composition.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Linq;
+@@ -142,7 +142,7 @@ public partial class SerializationManager
+                 typeParam,
+                 parentParam,
+                 childParam,
+-                contextParam).Compile();
++                contextParam).Compile(OperatingSystem.IsAndroid());
+         }, (node, this));
+     }
+ 
+diff --git a/Robust.Shared/Serialization/Manager/SerializationManager.Copying.cs b/Robust.Shared/Serialization/Manager/SerializationManager.Copying.cs
+index 8920103..826b8ca 100644
+--- a/Robust.Shared/Serialization/Manager/SerializationManager.Copying.cs
++++ b/Robust.Shared/Serialization/Manager/SerializationManager.Copying.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Frozen;
+ using System.Linq.Expressions;
+@@ -64,7 +64,7 @@ public sealed partial class SerializationManager
+                 sourceParam,
+                 targetParam,
+                 hookCtxParam,
+-                contextParam).Compile();
++                contextParam).Compile(OperatingSystem.IsAndroid());
+         }, this);
+     }
+ 
+@@ -139,7 +139,7 @@ public sealed partial class SerializationManager
+                 targetParam,
+                 hookCtxParam,
+                 contextParam)
+-                .Compile();
++                .Compile(OperatingSystem.IsAndroid());
+         }
+ 
+         var type = typeof(T);
+@@ -186,7 +186,7 @@ public sealed partial class SerializationManager
+                     Expression.Constant(false)), typeof(object)),
+                 sourceParam,
+                 hookCtxParam,
+-                contextParam).Compile();
++                contextParam).Compile(OperatingSystem.IsAndroid());
+         }, this);
+     }
+ 
+@@ -268,7 +268,7 @@ public sealed partial class SerializationManager
+                     Expression.Convert(call, actualType),
+                     sourceParam,
+                     hookCtxParam,
+-                    contextParam).Compile();
++                    contextParam).Compile(OperatingSystem.IsAndroid());
+             }, this);
+     }
+ 
 diff --git a/Robust.Shared/Serialization/Manager/SerializationManager.Instantiation.cs b/Robust.Shared/Serialization/Manager/SerializationManager.Instantiation.cs
 index eeefefe..d8d584c 100644
 --- a/Robust.Shared/Serialization/Manager/SerializationManager.Instantiation.cs
@@ -10070,7 +10882,7 @@ index eeefefe..d8d584c 100644
      }
  }
 diff --git a/Robust.Shared/Serialization/Manager/SerializationManager.Reading.cs b/Robust.Shared/Serialization/Manager/SerializationManager.Reading.cs
-index b2b5d27..fece0b8 100644
+index b2b5d27..a5d6e65 100644
 --- a/Robust.Shared/Serialization/Manager/SerializationManager.Reading.cs
 +++ b/Robust.Shared/Serialization/Manager/SerializationManager.Reading.cs
 @@ -1,4 +1,4 @@
@@ -10103,6 +10915,24 @@ index b2b5d27..fece0b8 100644
  
                                  var valObj = instanceProvider == null ? definition.InstantiateObj() : instanceProvider.Invoke()!;
                                  definition.PopulateObj(ref valObj, mapping, this, hookCtx, context);
+@@ -1104,7 +1120,7 @@ namespace Robust.Shared.Serialization.Manager
+                     call,
+                     nodeParam,
+                     hookCtxParam,
+-                    contextParam).Compile();
++                    contextParam).Compile(OperatingSystem.IsAndroid());
+             }, this);
+         }
+ 
+@@ -1342,7 +1358,7 @@ namespace Robust.Shared.Serialization.Manager
+                 hookCtxParam,
+                 contextParam,
+                 instantiatorParam)
+-                .Compile();
++                .Compile(OperatingSystem.IsAndroid());
+         }
+ 
+         private ISerializationManager.InstantiationDelegate<T>? UnwrapInstantiationDelegate<T>(
 @@ -1443,7 +1459,12 @@ namespace Robust.Shared.Serialization.Manager
              where TValue : ISerializationGenerated<TValue>
          {
@@ -10117,8 +10947,36 @@ index b2b5d27..fece0b8 100644
  
              var instance = instanceProvider();
  
+diff --git a/Robust.Shared/Serialization/Manager/SerializationManager.Writing.cs b/Robust.Shared/Serialization/Manager/SerializationManager.Writing.cs
+index 3948603..0bea4c5 100644
+--- a/Robust.Shared/Serialization/Manager/SerializationManager.Writing.cs
++++ b/Robust.Shared/Serialization/Manager/SerializationManager.Writing.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Frozen;
+ using System.Globalization;
+@@ -56,7 +56,7 @@ public sealed partial class SerializationManager
+                 call,
+                 valueParam,
+                 alwaysWrite,
+-                contextParam).Compile();
++                contextParam).Compile(OperatingSystem.IsAndroid());
+         }, this);
+     }
+ 
+@@ -206,7 +206,7 @@ public sealed partial class SerializationManager
+                 call,
+                 objParam,
+                 alwaysWriteParam,
+-                contextParam).Compile();
++                contextParam).Compile(OperatingSystem.IsAndroid());
+         }
+ 
+         var type = typeof(T);
 diff --git a/Robust.Shared/Serialization/Manager/SerializationManager.cs b/Robust.Shared/Serialization/Manager/SerializationManager.cs
-index 151805d..680038d 100644
+index 151805d..b2e1aba 100644
 --- a/Robust.Shared/Serialization/Manager/SerializationManager.cs
 +++ b/Robust.Shared/Serialization/Manager/SerializationManager.cs
 @@ -33,6 +33,7 @@ namespace Robust.Shared.Serialization.Manager
@@ -10129,36 +10987,41 @@ index 151805d..680038d 100644
  
          private ImmutableHashSet<Type> _copyByRefRegistrations = ImmutableHashSet<Type>.Empty;
  
-@@ -114,66 +115,85 @@ namespace Robust.Shared.Serialization.Manager
+@@ -114,67 +115,101 @@ namespace Robust.Shared.Serialization.Manager
                  }
              }
  
-+            var sawmill = Logger.GetSawmill(LogCategory);
-+            _sawmill = sawmill;
-+            _serializerSawmill = Logger.GetSawmill("szr");
-+
-             Parallel.ForEach(_reflectionManager.FindAllTypes(), type =>
-             {
+-            Parallel.ForEach(_reflectionManager.FindAllTypes(), type =>
+-            {
 -                var meansDef = false;
 -                foreach (var meansAttr in meansDataDef)
-+                try
-                 {
+-                {
 -                    if (!_reflectionManager.IsAttributeDefined(type, meansAttr))
 -                        continue;
 -
 -                    meansDef = true;
 -                    break;
 -                }
--
++            var sawmill = Logger.GetSawmill(LogCategory);
++            _sawmill = sawmill;
++            _serializerSawmill = Logger.GetSawmill("szr");
+ 
 -                if (meansDef)
 -                    registrations.Add(type);
--
++            var parallelOptions = new ParallelOptions
++            {
++                MaxDegreeOfParallelism = OperatingSystem.IsAndroid() ? 2 : -1
++            };
+ 
 -                if (_reflectionManager.IsAttributeDefined(type, typeof(DataRecordAttribute)))
 -                {
 -                    records[type] = 0;
 -                }
 -                else
--                {
++            Parallel.ForEach(_reflectionManager.FindAllTypes(), parallelOptions, type =>
++            {
++                try
+                 {
 -                    var meansRecord = false;
 -                    foreach (var meansAttr in meansDataRecord)
 +                    var meansDef = false;
@@ -10205,7 +11068,8 @@ index 151805d..680038d 100644
 -            var sawmill = Logger.GetSawmill(LogCategory);
 -            _serializerSawmill = Logger.GetSawmill("szr");
 -
-             Parallel.ForEach(registrations, type =>
+-            Parallel.ForEach(registrations, type =>
++            void RegisterDataDefinitionType(Type type)
              {
 -                if (type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition)
 +                try
@@ -10250,12 +11114,23 @@ index 151805d..680038d 100644
 -                    return;
 +                    sawmill.Warning($"Skipping incompatible component/definition for {type}: {ex.Message}");
                  }
--
++            }
+ 
 -                _dataDefinitions.GetOrAdd(type, static (t, s) => s.Item1.CreateDataDefinition(t, s.isRecord), (this, isRecord));
-             });
+-            });
++            if (OperatingSystem.IsAndroid())
++            {
++                foreach (var type in registrations)
++                    RegisterDataDefinitionType(type);
++            }
++            else
++            {
++                Parallel.ForEach(registrations, parallelOptions, RegisterDataDefinitionType);
++            }
  
              var duplicateErrors = new StringBuilder();
-@@ -279,14 +299,33 @@ namespace Robust.Shared.Serialization.Manager
+             var invalidIncludes = new StringBuilder();
+@@ -279,14 +314,33 @@ namespace Robust.Shared.Serialization.Manager
              return true;
          }
  
@@ -10348,10 +11223,10 @@ index ead07fe..841047f 100644
  
          /// <summary>
 diff --git a/Robust.Shared/Serialization/TypeSerializers/Implementations/ComponentRegistrySerializer.cs b/Robust.Shared/Serialization/TypeSerializers/Implementations/ComponentRegistrySerializer.cs
-index 4f71d0d..3f06e31 100644
+index f7e62a0..ad1410c 100644
 --- a/Robust.Shared/Serialization/TypeSerializers/Implementations/ComponentRegistrySerializer.cs
 +++ b/Robust.Shared/Serialization/TypeSerializers/Implementations/ComponentRegistrySerializer.cs
-@@ -82,35 +82,42 @@ namespace Robust.Shared.Serialization.TypeSerializers.Implementations
+@@ -84,35 +84,42 @@ namespace Robust.Shared.Serialization.TypeSerializers.Implementations
  
                  Component comp;
                  var tuple = (inst: this, type: registration.Type, serialization: serializationManager, hookCtx, context);
@@ -10418,7 +11293,7 @@ index 4f71d0d..3f06e31 100644
              }
  
              return components;
-@@ -287,6 +294,11 @@ namespace Robust.Shared.Serialization.TypeSerializers.Implementations
+@@ -292,6 +299,11 @@ namespace Robust.Shared.Serialization.TypeSerializers.Implementations
              SerializationHookContext hookCtx,
              ISerializationContext? context)
          {
@@ -10430,7 +11305,7 @@ index 4f71d0d..3f06e31 100644
              var comp = (Component) inst._dynamicTypeFactoryInternal.CreateInstanceUnchecked(type, inject: false);
  #pragma warning disable CS0618 // Type or member is obsolete
              comp = comp.Instantiate();
-@@ -296,6 +308,36 @@ namespace Robust.Shared.Serialization.TypeSerializers.Implementations
+@@ -301,6 +313,36 @@ namespace Robust.Shared.Serialization.TypeSerializers.Implementations
              return comp;
          }
  
@@ -10926,6 +11801,25 @@ index 328e021..13a9d2f 100644
      private static extern int nanosleep(timespec* req, timespec* rem);
  
      private struct timespec
+diff --git a/Robust.Shared/Toolshed/ToolshedCommandImplementor.cs b/Robust.Shared/Toolshed/ToolshedCommandImplementor.cs
+index 0d3a182..22ec551 100644
+--- a/Robust.Shared/Toolshed/ToolshedCommandImplementor.cs
++++ b/Robust.Shared/Toolshed/ToolshedCommandImplementor.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Collections.Generic;
+ using System.Diagnostics.CodeAnalysis;
+ using System.Linq;
+@@ -552,7 +552,7 @@ internal sealed class ToolshedCommandImplementor
+         else if (returnType.IsValueType)
+             partialShim = Expression.Convert(partialShim, typeof(object)); // Have to box primitives.
+ 
+-        return Expression.Lambda<Func<CommandInvocationArguments, object?>>(partialShim, args).Compile();
++        return Expression.Lambda<Func<CommandInvocationArguments, object?>>(partialShim, args).Compile(OperatingSystem.IsAndroid());
+     }
+ 
+     private Expression GetParamExpr(ParameterInfo param, Type? pipedType, ParameterExpression args)
 diff --git a/Robust.Shared/Utility/ResPath.cs b/Robust.Shared/Utility/ResPath.cs
 index 1dc2126..f761352 100644
 --- a/Robust.Shared/Utility/ResPath.cs
@@ -10968,17 +11862,17 @@ index 1dc2126..f761352 100644
  
      #endregion
 diff --git a/Robust.Shared/Utility/TypeHelpers.cs b/Robust.Shared/Utility/TypeHelpers.cs
-index 8831e60..2b32873 100644
+index f9d8465..cd21e8e 100644
 --- a/Robust.Shared/Utility/TypeHelpers.cs
 +++ b/Robust.Shared/Utility/TypeHelpers.cs
 @@ -183,23 +183,53 @@ namespace Robust.Shared.Utility
  
          public static bool HasCustomAttribute<T>(this MemberInfo memberInfo) where T : Attribute
          {
--            return memberInfo.GetCustomAttribute<T>() != null;
+-            return Attribute.IsDefined(memberInfo, typeof(T));
 +            try
 +            {
-+                return memberInfo.GetCustomAttribute<T>() != null;
++                return Attribute.IsDefined(memberInfo, typeof(T));
 +            }
 +            catch (TypeLoadException)
 +            {
@@ -10988,10 +11882,10 @@ index 8831e60..2b32873 100644
  
          public static bool HasCustomAttribute<T>(this ParameterInfo memberInfo) where T : Attribute
          {
--            return memberInfo.GetCustomAttribute<T>() != null;
+-            return Attribute.IsDefined(memberInfo, typeof(T));
 +            try
 +            {
-+                return memberInfo.GetCustomAttribute<T>() != null;
++                return Attribute.IsDefined(memberInfo, typeof(T));
 +            }
 +            catch (TypeLoadException)
 +            {

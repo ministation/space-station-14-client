@@ -1,14 +1,15 @@
 # Android-клиент Space Station 14
 
 Здесь лежит Android-приложение, которое запускает **настоящий клиент Space Station 14**:
-движок [RobustToolbox](https://github.com/space-wizards/RobustToolbox) 295.0.2 и контент сервера,
+движок [RobustToolbox](https://github.com/space-wizards/RobustToolbox) 299.3.0 и контент сервера,
 скачанный с его CDN. Лаунчер и игровой UI штатные, из SS14, поэтому выглядят как на ПК.
 
 ```
 android/
   host/                    Android-проект приложения (net10.0-android)
-  patches/                 Android-патч движка (из mobile-порта SolomonNumb1, адаптирован под 295.0.2)
-  scripts/fetch-engine.sh  клон RobustToolbox v295.0.2 + патч в vendor/RobustToolbox
+  patches/                 Android-патч движка (из mobile-порта SolomonNumb1, адаптирован под 299.3.0)
+                           и патч сокетов Lidgren
+  scripts/fetch-engine.sh  клон RobustToolbox v299.3.0 + патчи в vendor/RobustToolbox
   scripts/build-native-libs.sh  сборка SDL3, FreeType, OpenAL, zstd, libsodium под Android
   scripts/build-apk.sh     сборка APK
   native/<abi>/*.so        результат build-native-libs.sh (gitignore)
