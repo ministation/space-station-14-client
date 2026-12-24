@@ -7,8 +7,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationId>ru.ministation.client</ApplicationId>
-    <ApplicationVersion>80</ApplicationVersion>
-    <ApplicationDisplayVersion>1.0.15</ApplicationDisplayVersion>
+    <ApplicationVersion>81</ApplicationVersion>
+    <ApplicationDisplayVersion>1.1.0</ApplicationDisplayVersion>
 
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>NU1701;CA1416</NoWarn>
@@ -86,6 +86,7 @@
     <!-- Engine-only boot resources (robust-299/Resources). Content resources come from the downloaded SS14.Client.zip. -->
     <EmbeddedResource Include="engine-resources.zip" />
     <EmbeddedResource Include="logo-long.png" />
+    <EmbeddedResource Include="icons/*.png" />
   </ItemGroup>
 
   <ItemGroup>

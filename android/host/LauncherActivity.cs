@@ -287,24 +287,107 @@ public sealed class LauncherActivity : Activity
     private float Density => Resources?.DisplayMetrics?.Density ?? 1f;
     private int Dp(float value) => (int)(value * Density);
 
-    private void LoadLogo(ImageView imageView)
+    private static readonly Dictionary<string, Bitmap?> EmbeddedBitmapCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static Bitmap? LoadEmbeddedBitmap(string fileName)
     {
+        lock (EmbeddedBitmapCache)
+        {
+            if (EmbeddedBitmapCache.TryGetValue(fileName, out var cached))
+                return cached;
+        }
+
+        Bitmap? bitmap = null;
         try
         {
             var resName = typeof(LauncherActivity).Assembly.GetManifestResourceNames()
-                .FirstOrDefault(n => n.EndsWith("logo-long.png", StringComparison.OrdinalIgnoreCase));
+                .FirstOrDefault(n => n.EndsWith(fileName, StringComparison.OrdinalIgnoreCase));
             if (resName != null)
             {
                 using var stream = typeof(LauncherActivity).Assembly.GetManifestResourceStream(resName);
                 if (stream != null)
-                {
-                    var bmp = BitmapFactory.DecodeStream(stream);
-                    imageView.SetImageBitmap(bmp);
-                    return;
-                }
+                    bitmap = BitmapFactory.DecodeStream(stream);
             }
         }
         catch {}
+
+        lock (EmbeddedBitmapCache)
+            EmbeddedBitmapCache[fileName] = bitmap;
+        return bitmap;
+    }
+
+    private void LoadLogo(ImageView imageView)
+    {
+        var bitmap = LoadEmbeddedBitmap("logo-long.png");
+        if (bitmap != null)
+            imageView.SetImageBitmap(bitmap);
+    }
+
+    private Drawable CreateIconDrawable(string fileName, int sizeDp)
+    {
+        var bitmap = LoadEmbeddedBitmap(fileName);
+        if (bitmap == null)
+            return new ColorDrawable(Color.Transparent);
+
+        var drawable = new BitmapDrawable(Resources, bitmap);
+        var px = Dp(sizeDp);
+        drawable.SetBounds(0, 0, px, px);
+        return drawable;
+    }
+
+    private void SetButtonIcon(Button button, string fileName, int sizeDp = 16)
+    {
+        if (LoadEmbeddedBitmap(fileName) == null)
+            return;
+        button.SetCompoundDrawables(CreateIconDrawable(fileName, sizeDp), null, null, null);
+        button.CompoundDrawablePadding = Dp(6);
+    }
+
+    private FrameLayout CreateIconButton(string iconFile, float widthDp, float heightDp, AngleSide side, string contentDescription, Action onClick)
+    {
+        var button = new FrameLayout(this);
+        button.Background = CreateAngleButtonBackground(Dp(10), side);
+        button.ContentDescription = contentDescription;
+        button.Clickable = true;
+        button.Click += (_, _) => onClick();
+        if (LoadEmbeddedBitmap(iconFile) != null)
+        {
+            var icon = new ImageView(this);
+            icon.SetImageBitmap(LoadEmbeddedBitmap(iconFile));
+            icon.SetScaleType(ImageView.ScaleType.FitCenter);
+            var iconLayout = new FrameLayout.LayoutParams(Dp(20), Dp(20));
+            iconLayout.Gravity = GravityFlags.Center;
+            button.AddView(icon, iconLayout);
+        }
+        button.LayoutParameters = new LinearLayout.LayoutParams(Dp(widthDp), Dp(heightDp));
+        return button;
+    }
+
+    private Button CreateIconTextButton(string iconFile, string text, float heightDp, int widthDp, AngleSide side, Action onClick)
+    {
+        var button = new Button(this) { Text = text, TextSize = 12f };
+        button.SetTextColor(LauncherTheme.Foreground);
+        button.SetPadding(Dp(8), 0, Dp(8), 0);
+        button.Gravity = GravityFlags.Center;
+        button.Background = CreateAngleButtonBackground(Dp(10), side);
+        SetButtonIcon(button, iconFile, 16);
+        button.Click += (_, _) => onClick();
+        button.LayoutParameters = new LinearLayout.LayoutParams(Dp(widthDp), Dp(heightDp));
+        return button;
+    }
+
+    private EditText CreateTextField(string hint, bool password = false)
+    {
+        var field = new EditText(this) { Hint = hint };
+        field.SetSingleLine(true);
+        field.TextSize = 14f;
+        field.SetTextColor(LauncherTheme.Foreground);
+        field.SetHintTextColor(LauncherTheme.SubText);
+        field.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
+        field.SetPadding(Dp(12), 0, Dp(12), 0);
+        if (password)
+            field.InputType = global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword;
+        return field;
     }
 
     private void BuildOfficialUi()
@@ -315,11 +398,11 @@ public sealed class LauncherActivity : Activity
         var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         header.SetBackgroundColor(LauncherTheme.HeaderBackground);
         header.SetGravity(GravityFlags.CenterVertical);
-        header.SetPadding(Dp(4), Dp(4), Dp(6), Dp(4));
+        header.SetPadding(Dp(8), Dp(2), Dp(6), Dp(2));
 
         var logo = new ImageView(this);
         logo.SetAdjustViewBounds(true);
-        logo.LayoutParameters = new LinearLayout.LayoutParams(Dp(184), Dp(46));
+        logo.LayoutParameters = new LinearLayout.LayoutParams(Dp(208), Dp(52));
         LoadLogo(logo);
         header.AddView(logo);
 
@@ -331,18 +414,20 @@ public sealed class LauncherActivity : Activity
 
         var links = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         links.SetGravity(GravityFlags.End);
-        var discord = CreateHeaderLinkButton("Discord", () => OpenUrl("https://discord.gg/ss14"));
-        links.AddView(discord, new LinearLayout.LayoutParams(Dp(100), Dp(26)) { RightMargin = Dp(2) });
-        var website = CreateHeaderLinkButton("Website", () => OpenUrl("https://spacestation14.com/"));
-        links.AddView(website, new LinearLayout.LayoutParams(Dp(100), Dp(26)));
+        var discord = CreateIconTextButton("icon-discord.png", "Discord", 28, 104, AngleSide.Both, () => OpenUrl("https://discord.gg/ss14"));
+        discord.LayoutParameters = new LinearLayout.LayoutParams(Dp(104), Dp(28)) { RightMargin = Dp(2) };
+        links.AddView(discord);
+        var website = CreateIconTextButton("icon-web.png", "Website", 28, 104, AngleSide.Both, () => OpenUrl("https://spacestation14.com/"));
+        website.LayoutParameters = new LinearLayout.LayoutParams(Dp(104), Dp(28));
+        links.AddView(website);
         right.AddView(links);
 
-        _accountBtn = new Button(this) { TextSize = 10f };
+        _accountBtn = new Button(this) { TextSize = 12f };
         _accountBtn.SetTextColor(LauncherTheme.Foreground);
-        _accountBtn.SetPadding(Dp(10), 0, Dp(10), 0);
+        _accountBtn.SetPadding(Dp(12), 0, Dp(10), 0);
         _accountBtn.Gravity = GravityFlags.Left | GravityFlags.CenterVertical;
         _accountBtn.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        _accountBtn.LayoutParameters = new LinearLayout.LayoutParams(Dp(202), Dp(26)) { TopMargin = Dp(2) };
+        _accountBtn.LayoutParameters = new LinearLayout.LayoutParams(Dp(210), Dp(28)) { TopMargin = Dp(2) };
         _accountBtn.Click += (_, _) => OnAccountButtonClicked();
         right.AddView(_accountBtn);
 
@@ -357,13 +442,14 @@ public sealed class LauncherActivity : Activity
         _pageHost.SetBackgroundColor(LauncherTheme.Background);
         root.AddView(_pageHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
+        _bottomBar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        _bottomBar.SetPadding(Dp(6), 0, Dp(6), 0);
+        _bottomBar.SetGravity(GravityFlags.CenterVertical);
+        root.AddView(_bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(46)));
+
         var edge = new View(this);
         edge.SetBackgroundColor(LauncherTheme.StripeEdge);
         root.AddView(edge, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)));
-
-        _bottomBar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        _bottomBar.SetPadding(Dp(4), 0, Dp(4), 0);
-        root.AddView(_bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(44)));
 
         SetContentView(root);
         root.SetOnApplyWindowInsetsListener(new SafeInsetsListener((view, insets) =>
@@ -400,23 +486,14 @@ public sealed class LauncherActivity : Activity
         return states;
     }
 
-    private Button CreateAngleButton(string text, float heightDp, int widthDp)
+    private Button CreateAngleButton(string text, float heightDp, int widthDp, float textSize = 13f)
     {
-        var button = new Button(this) { Text = text, TextSize = 12f };
+        var button = new Button(this) { Text = text, TextSize = textSize };
         button.SetTextColor(LauncherTheme.Foreground);
         button.SetPadding(Dp(10), 0, Dp(10), 0);
+        button.Gravity = GravityFlags.Center;
         button.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
         button.LayoutParameters = new LinearLayout.LayoutParams(Dp(widthDp), Dp(heightDp)) { RightMargin = Dp(4) };
-        return button;
-    }
-
-    private Button CreateHeaderLinkButton(string text, Action onClick)
-    {
-        var button = new Button(this) { Text = text, TextSize = 10f };
-        button.SetTextColor(LauncherTheme.Foreground);
-        button.SetPadding(Dp(8), 0, Dp(8), 0);
-        button.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        button.Click += (_, _) => onClick();
         return button;
     }
 
@@ -427,8 +504,8 @@ public sealed class LauncherActivity : Activity
 
         var account = _storage.GetActiveAccount();
         _accountBtn.Text = account != null && !string.IsNullOrEmpty(account.Token)
-            ? account.Username + " ▼"
-            : "Log in ▼";
+            ? account.Username + "  ▾"
+            : "Log in  ▾";
         _accountBtn.SetTextColor(account != null ? Color.ParseColor("#86EFAC") : LauncherTheme.SubText);
         RebuildShell();
     }
@@ -469,25 +546,16 @@ public sealed class LauncherActivity : Activity
 
     private void AddLoginChrome()
     {
-        var logs = CreateFooterTextButton("Logs", () => ShowCrashReporterDialog());
-        _bottomBar.AddView(logs, new LinearLayout.LayoutParams(Dp(150), Dp(30)) { LeftMargin = Dp(4), TopMargin = Dp(4) });
+        var logs = CreateAngleButton("Logs", 32, 96, 12f);
+        logs.Click += (_, _) => ShowCrashReporterDialog();
+        _bottomBar.AddView(logs, new LinearLayout.LayoutParams(Dp(96), Dp(32)) { LeftMargin = Dp(4) });
         var spacer = new Space(this);
         _bottomBar.AddView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-        var version = new TextView(this) { Text = GetCurrentAppVersion(), TextSize = 10f };
+        var version = new TextView(this) { Text = GetCurrentAppVersion(), TextSize = 11f };
         version.SetTextColor(LauncherTheme.SubText);
         version.Gravity = GravityFlags.CenterVertical;
-        version.SetPadding(0, 0, Dp(6), 0);
+        version.SetPadding(0, 0, Dp(8), 0);
         _bottomBar.AddView(version, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.MatchParent));
-    }
-
-    private TextView CreateFooterTextButton(string text, Action onClick)
-    {
-        var view = new TextView(this) { Text = text, TextSize = 10f };
-        view.SetTextColor(LauncherTheme.Foreground);
-        view.Gravity = GravityFlags.CenterVertical;
-        view.SetPadding(Dp(6), 0, Dp(6), 0);
-        view.Click += (_, _) => onClick();
-        return view;
     }
 
     private void SetOverlayProgress(int percent)
@@ -522,56 +590,56 @@ public sealed class LauncherActivity : Activity
             Orientation = Orientation.Vertical,
             Visibility = ViewStates.Gone
         };
-        _overlayBox.SetBackgroundColor(Color.Argb(204, 0x18, 0x18, 0x1A));
+        _overlayBox.SetBackgroundColor(LauncherTheme.OverlayDim);
         _overlayBox.SetGravity(GravityFlags.Center);
         _overlayBox.Clickable = true;
 
         var modal = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        modal.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
-        modal.SetPadding(Dp(18), Dp(14), Dp(18), Dp(12));
-        _overlayBox.AddView(modal, new LinearLayout.LayoutParams(Dp(420), ViewGroup.LayoutParams.WrapContent));
+        modal.Background = new AngleDrawable(LauncherTheme.Background, Dp(12), AngleSide.Both);
+        modal.SetPadding(Dp(24), Dp(18), Dp(24), Dp(16));
+        _overlayBox.AddView(modal, new LinearLayout.LayoutParams(Dp(460), ViewGroup.LayoutParams.WrapContent));
 
         var title = new TextView(this) { Text = "Connecting" };
         title.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
-        title.TextSize = 16f;
-        title.SetTextColor(LauncherTheme.Foreground);
+        title.TextSize = 20f;
+        title.SetTextColor(LauncherTheme.NanoGold);
         title.Gravity = GravityFlags.Center;
         modal.AddView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
-        _overlayText = new TextView(this) { Text = "Connecting...", TextSize = 11f };
+        _overlayText = new TextView(this) { Text = "Connecting...", TextSize = 13f };
         _overlayText.SetTextColor(LauncherTheme.SubText);
         _overlayText.Gravity = GravityFlags.Center;
-        _overlayText.SetPadding(0, Dp(10), 0, 0);
+        _overlayText.SetPadding(0, Dp(12), 0, 0);
         modal.AddView(_overlayText, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         _overlayBar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         var barBackground = new global::Android.Graphics.Drawables.GradientDrawable();
         barBackground.SetColor(Color.ParseColor("#3A3A40"));
-        barBackground.SetCornerRadius(Dp(3));
+        barBackground.SetCornerRadius(0);
         _overlayBar.Background = barBackground;
 
         _overlayFill = new View(this);
         var fillDrawable = new global::Android.Graphics.Drawables.GradientDrawable();
-        fillDrawable.SetColor(Color.ParseColor("#2E9E5B"));
-        fillDrawable.SetCornerRadius(Dp(3));
+        fillDrawable.SetColor(LauncherTheme.NanoGold);
+        fillDrawable.SetCornerRadius(0);
         _overlayFill.Background = fillDrawable;
         _overlayBar.AddView(_overlayFill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent));
 
-        modal.AddView(_overlayBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(16))
+        modal.AddView(_overlayBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(10))
         {
-            TopMargin = Dp(12)
+            TopMargin = Dp(16)
         });
 
         var bottom = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         bottom.SetGravity(GravityFlags.CenterVertical);
-        bottom.SetPadding(0, Dp(12), 0, 0);
-        var cancel = CreateAngleButton("Cancel", 28, 96);
+        bottom.SetPadding(0, Dp(14), 0, 0);
+        var cancel = CreateAngleButton("Cancel", 36, 110, 13f);
         cancel.Click += (_, _) =>
         {
             Window?.ClearFlags(WindowManagerFlags.KeepScreenOn);
             _overlayBox.Visibility = ViewStates.Gone;
         };
-        bottom.AddView(cancel, new LinearLayout.LayoutParams(Dp(96), Dp(28)));
+        bottom.AddView(cancel, new LinearLayout.LayoutParams(Dp(110), Dp(36)));
         modal.AddView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         AddContentView(_overlayBox, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
@@ -583,12 +651,21 @@ public sealed class LauncherActivity : Activity
         var tabs = new[] { (Tab.Home, "Home"), (Tab.Servers, "Servers"), (Tab.Options, "Options") };
         foreach (var (tab, label) in tabs)
         {
-            var tabView = new TextView(this) { Text = label, TextSize = 13f };
+            var tabView = new TextView(this) { Text = label, TextSize = 15f };
             tabView.Gravity = GravityFlags.Center;
-            tabView.SetPadding(Dp(18), 0, Dp(18), 0);
-            tabView.SetTextColor(_activeTab == tab ? LauncherTheme.Foreground : LauncherTheme.SubText);
+            tabView.SetPadding(Dp(24), 0, Dp(24), 0);
+            tabView.SetTextColor(LauncherTheme.Foreground);
             if (_activeTab == tab)
-                tabView.Background = new ColorDrawable(Color.Argb(204, 0x3E, 0x6C, 0x45));
+            {
+                tabView.Background = new ColorDrawable(LauncherTheme.TabSelected);
+            }
+            else
+            {
+                var tabStates = new StateListDrawable();
+                tabStates.AddState(new[] { global::Android.Resource.Attribute.StatePressed }, new ColorDrawable(LauncherTheme.TabItemHovered));
+                tabStates.AddState(Array.Empty<int>(), new ColorDrawable(Color.Transparent));
+                tabView.Background = tabStates;
+            }
             tabView.Click += (_, _) => SwitchTab(tab);
             _bottomBar.AddView(tabView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.MatchParent));
         }
@@ -596,10 +673,10 @@ public sealed class LauncherActivity : Activity
         var spacer = new Space(this);
         _bottomBar.AddView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        _versionLabel = new TextView(this) { Text = GetCurrentAppVersion(), TextSize = 10f };
+        _versionLabel = new TextView(this) { Text = GetCurrentAppVersion(), TextSize = 11f };
         _versionLabel.SetTextColor(LauncherTheme.SubText);
         _versionLabel.Gravity = GravityFlags.CenterVertical;
-        _versionLabel.SetPadding(Dp(8), 0, Dp(8), 0);
+        _versionLabel.SetPadding(Dp(10), 0, Dp(8), 0);
         _versionLabel.Click += (_, _) => _ = CheckForUpdatesAsync(true);
         _bottomBar.AddView(_versionLabel, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.MatchParent));
     }
@@ -624,35 +701,36 @@ public sealed class LauncherActivity : Activity
         }
 
         var list = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        list.SetBackgroundColor(LauncherTheme.PopupBackground);
-        list.SetPadding(Dp(2), Dp(4), Dp(2), Dp(4));
+        list.Background = new AngleDrawable(LauncherTheme.PopupBackground, Dp(12), AngleSide.Both);
+        list.SetPadding(Dp(6), Dp(8), Dp(6), Dp(8));
 
-        var popup = new PopupWindow(list, Dp(220), ViewGroup.LayoutParams.WrapContent, true);
+        var popup = new PopupWindow(list, Dp(240), ViewGroup.LayoutParams.WrapContent, true);
         popup.SetBackgroundDrawable(new ColorDrawable(Color.Transparent));
         popup.OutsideTouchable = true;
         popup.Elevation = Dp(8);
 
-        var user = new TextView(this) { Text = account.Username, TextSize = 10f };
+        var user = new TextView(this) { Text = account.Username, TextSize = 12f };
         user.SetTextColor(LauncherTheme.SubText);
-        user.SetPadding(Dp(12), Dp(6), Dp(12), Dp(6));
+        user.SetPadding(Dp(10), Dp(4), Dp(10), Dp(6));
         list.AddView(user, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
         var line = new View(this);
         line.SetBackgroundColor(Color.Argb(170, 0x57, 0x5B, 0x7F));
-        list.AddView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)));
+        list.AddView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)) { BottomMargin = Dp(4) });
 
         void AddItem(string text, Action action)
         {
-            var item = new TextView(this) { Text = text, TextSize = 12f };
+            var item = new Button(this) { Text = text, TextSize = 13f };
             item.SetTextColor(LauncherTheme.Foreground);
-            item.SetPadding(Dp(12), Dp(9), Dp(12), Dp(9));
-            item.Clickable = true;
+            item.Gravity = GravityFlags.Left | GravityFlags.CenterVertical;
+            item.SetPadding(Dp(12), 0, Dp(12), 0);
+            item.Background = CreateAngleButtonBackground(Dp(8), AngleSide.Both);
             item.Click += (_, _) =>
             {
                 popup.Dismiss();
                 action();
             };
-            list.AddView(item, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+            list.AddView(item, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(36)) { TopMargin = Dp(4) });
         }
 
         AddItem("Log out", PerformLogout);
@@ -684,9 +762,12 @@ public sealed class LauncherActivity : Activity
 
     private View BuildLoginPage()
     {
+        var scroll = new ScrollView(this);
+        scroll.FillViewport = true;
+
         var page = new LinearLayout(this) { Orientation = Orientation.Vertical };
         page.SetGravity(GravityFlags.CenterHorizontal);
-        page.SetPadding(Dp(16), Dp(10), Dp(16), Dp(6));
+        page.SetPadding(Dp(16), Dp(14), Dp(16), Dp(8));
 
         var title = new TextView(this) { Text = "Log in", TextSize = 20f };
         title.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
@@ -696,28 +777,15 @@ public sealed class LauncherActivity : Activity
 
         var form = new LinearLayout(this) { Orientation = Orientation.Vertical };
         form.SetGravity(GravityFlags.CenterHorizontal);
-        page.AddView(form, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
+        page.AddView(form, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
-        _loginUser = new EditText(this) { Hint = "Username" };
-        _loginUser.SetSingleLine(true);
-        _loginUser.TextSize = 12f;
-        _loginUser.SetTextColor(LauncherTheme.Foreground);
-        _loginUser.SetHintTextColor(LauncherTheme.SubText);
-        _loginUser.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
-        _loginUser.SetPadding(Dp(8), 0, Dp(8), 0);
-        form.AddView(_loginUser, new LinearLayout.LayoutParams(Dp(300), Dp(32)) { TopMargin = Dp(8) });
+        _loginUser = CreateTextField("Username");
+        form.AddView(_loginUser, new LinearLayout.LayoutParams(Dp(340), Dp(42)) { TopMargin = Dp(12) });
 
-        _loginPass = new EditText(this) { Hint = "Password" };
-        _loginPass.SetSingleLine(true);
-        _loginPass.TextSize = 12f;
-        _loginPass.InputType = global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword;
-        _loginPass.SetTextColor(LauncherTheme.Foreground);
-        _loginPass.SetHintTextColor(LauncherTheme.SubText);
-        _loginPass.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
-        _loginPass.SetPadding(Dp(8), 0, Dp(8), 0);
-        form.AddView(_loginPass, new LinearLayout.LayoutParams(Dp(300), Dp(32)) { TopMargin = Dp(4) });
+        _loginPass = CreateTextField("Password", password: true);
+        form.AddView(_loginPass, new LinearLayout.LayoutParams(Dp(340), Dp(42)) { TopMargin = Dp(8) });
 
-        var showPassword = new CheckBox(this) { Text = "Show password", TextSize = 11f };
+        var showPassword = new CheckBox(this) { Text = "Show password", TextSize = 12f };
         showPassword.SetTextColor(LauncherTheme.Foreground);
         showPassword.ButtonTintList = global::Android.Content.Res.ColorStateList.ValueOf(LauncherTheme.NanoGold);
         showPassword.CheckedChange += (_, args) =>
@@ -726,32 +794,40 @@ public sealed class LauncherActivity : Activity
                 ? global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationVisiblePassword
                 : global::Android.Text.InputTypes.ClassText | global::Android.Text.InputTypes.TextVariationPassword;
         };
-        form.AddView(showPassword, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(28)) { TopMargin = Dp(2) });
+        form.AddView(showPassword, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(36)) { TopMargin = Dp(4) });
 
-        _loginError = new TextView(this) { TextSize = 11f };
-        _loginError.SetTextColor(Color.ParseColor("#FF6B6B"));
+        _loginError = new TextView(this) { TextSize = 12f };
+        _loginError.SetTextColor(LauncherTheme.ErrorText);
         _loginError.Gravity = GravityFlags.Center;
         _loginError.Visibility = ViewStates.Gone;
-        form.AddView(_loginError, new LinearLayout.LayoutParams(Dp(300), ViewGroup.LayoutParams.WrapContent));
+        form.AddView(_loginError, new LinearLayout.LayoutParams(Dp(340), ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(4) });
 
         var buttons = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         buttons.SetGravity(GravityFlags.Center);
-        _loginSubmit = CreateAngleButton("Log In", 32, 100);
+        _loginSubmit = CreateAngleButton("Log In", 40, 120, 14f);
+        _loginSubmit.LayoutParameters = new LinearLayout.LayoutParams(Dp(120), Dp(40)) { RightMargin = Dp(8) };
         _loginSubmit.Click += async (_, _) => await SubmitLoginAsync();
         buttons.AddView(_loginSubmit);
-        var forgot = CreateAngleButton("Forgot password", 32, 150);
+        var forgot = CreateAngleButton("Forgot password", 40, 170, 14f);
+        forgot.LayoutParameters = new LinearLayout.LayoutParams(Dp(170), Dp(40));
         forgot.Click += (_, _) => OpenUrl("https://account.spacestation14.com/Identity/Account/ForgotPassword");
         buttons.AddView(forgot);
-        form.AddView(buttons, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(4) });
+        form.AddView(buttons, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(8) });
+
+        var spacer = new Space(this);
+        page.AddView(spacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
         var footer = new LinearLayout(this) { Orientation = Orientation.Vertical };
         footer.SetGravity(GravityFlags.CenterHorizontal);
-        var register = CreateAngleButton("Register", 32, 150);
+        var register = CreateAngleButton("Register", 42, 190, 15f);
+        register.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
+        register.LayoutParameters = new LinearLayout.LayoutParams(Dp(190), Dp(42));
         register.Click += (_, _) => OpenUrl("https://account.spacestation14.com/Identity/Account/Register");
-        footer.AddView(register, new LinearLayout.LayoutParams(Dp(150), Dp(32)));
-        page.AddView(footer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(4) });
+        footer.AddView(register, new LinearLayout.LayoutParams(Dp(190), Dp(42)));
+        page.AddView(footer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { BottomMargin = Dp(6) });
 
-        return page;
+        scroll.AddView(page, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        return scroll;
     }
 
     private async Task SubmitLoginAsync()
@@ -830,6 +906,9 @@ public sealed class LauncherActivity : Activity
 
     private View BuildTfaPage()
     {
+        var scroll = new ScrollView(this);
+        scroll.FillViewport = true;
+
         var page = new LinearLayout(this) { Orientation = Orientation.Vertical };
         page.SetGravity(GravityFlags.CenterHorizontal);
         page.SetPadding(Dp(16), Dp(10), Dp(16), Dp(6));
@@ -843,54 +922,52 @@ public sealed class LauncherActivity : Activity
         var message = new TextView(this)
         {
             Text = "Enter the 6 digit code from your authenticator app.",
-            TextSize = 11f
+            TextSize = 13f
         };
         message.SetTextColor(LauncherTheme.SubText);
         message.Gravity = GravityFlags.Center;
-        message.SetPadding(Dp(20), Dp(6), Dp(20), 0);
+        message.SetPadding(Dp(20), Dp(8), Dp(20), 0);
         page.AddView(message);
 
         var form = new LinearLayout(this) { Orientation = Orientation.Vertical };
         form.SetGravity(GravityFlags.CenterHorizontal);
-        page.AddView(form, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
+        page.AddView(form, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
 
-        _tfaCode = new EditText(this) { Hint = "000000" };
-        _tfaCode.SetSingleLine(true);
+        _tfaCode = CreateTextField("000000");
         _tfaCode.InputType = global::Android.Text.InputTypes.ClassNumber;
         _tfaCode.SetFilters(new global::Android.Text.IInputFilter[] { new global::Android.Text.InputFilterLengthFilter(6) });
-        _tfaCode.TextSize = 16f;
+        _tfaCode.TextSize = 18f;
         _tfaCode.Gravity = GravityFlags.Center;
-        _tfaCode.SetTextColor(LauncherTheme.Foreground);
-        _tfaCode.SetHintTextColor(LauncherTheme.SubText);
-        _tfaCode.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
-        _tfaCode.SetPadding(Dp(8), 0, Dp(8), 0);
-        form.AddView(_tfaCode, new LinearLayout.LayoutParams(Dp(300), Dp(36)) { TopMargin = Dp(10) });
+        form.AddView(_tfaCode, new LinearLayout.LayoutParams(Dp(340), Dp(44)) { TopMargin = Dp(12) });
 
-        _tfaError = new TextView(this) { TextSize = 11f };
-        _tfaError.SetTextColor(Color.ParseColor("#FF6B6B"));
+        _tfaError = new TextView(this) { TextSize = 12f };
+        _tfaError.SetTextColor(LauncherTheme.ErrorText);
         _tfaError.Gravity = GravityFlags.Center;
         _tfaError.Visibility = ViewStates.Gone;
-        form.AddView(_tfaError, new LinearLayout.LayoutParams(Dp(300), ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(4) });
+        form.AddView(_tfaError, new LinearLayout.LayoutParams(Dp(340), ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(4) });
 
         var buttons = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         buttons.SetGravity(GravityFlags.Center);
-        _tfaConfirm = CreateAngleButton("Confirm", 32, 110);
+        _tfaConfirm = CreateAngleButton("Confirm", 40, 120, 14f);
+        _tfaConfirm.LayoutParameters = new LinearLayout.LayoutParams(Dp(120), Dp(40)) { RightMargin = Dp(8) };
         _tfaConfirm.Click += async (_, _) => await ConfirmTfaAsync();
         buttons.AddView(_tfaConfirm);
-        var cancel = CreateAngleButton("Cancel", 32, 110);
+        var cancel = CreateAngleButton("Cancel", 40, 120, 14f);
+        cancel.LayoutParameters = new LinearLayout.LayoutParams(Dp(120), Dp(40));
         cancel.Click += (_, _) =>
         {
             _tfaRequired = false;
             RebuildShell();
         };
         buttons.AddView(cancel);
-        form.AddView(buttons, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(8) });
+        form.AddView(buttons, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { TopMargin = Dp(10) });
 
-        var recovery = CreateAngleButton("Recovery code", 32, 150);
+        var recovery = CreateAngleButton("Recovery code", 38, 170, 13f);
         recovery.Click += (_, _) => OpenUrl("https://account.spacestation14.com/Identity/Account/Manage");
-        form.AddView(recovery, new LinearLayout.LayoutParams(Dp(150), Dp(32)) { TopMargin = Dp(6) });
+        form.AddView(recovery, new LinearLayout.LayoutParams(Dp(170), Dp(38)) { TopMargin = Dp(8) });
 
-        return page;
+        scroll.AddView(page, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        return scroll;
     }
 
     private async Task ConfirmTfaAsync()
@@ -947,17 +1024,22 @@ public sealed class LauncherActivity : Activity
 
         var heading = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         heading.SetGravity(GravityFlags.CenterVertical);
-        heading.SetPadding(Dp(4), Dp(2), Dp(4), Dp(2));
+        heading.SetPadding(Dp(12), Dp(6), Dp(12), Dp(4));
         var title = new TextView(this) { Text = "Favorite Servers", TextSize = 20f };
         title.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         title.SetTextColor(LauncherTheme.NanoGold);
         heading.AddView(title);
         var spacer = new Space(this);
         heading.AddView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-        var refresh = CreateAngleButton("Refresh", 26, 80);
-        refresh.Click += async (_, _) => await RefreshHubServersAsync();
+        var refresh = CreateIconButton("icon-refresh.png", 42, 36, AngleSide.OpenRight, "Refresh favorites", () => _ = RefreshHubServersAsync());
+        refresh.LayoutParameters = new LinearLayout.LayoutParams(Dp(42), Dp(36)) { RightMargin = Dp(2) };
+        var add = CreateIconButton("icon-plus.png", 42, 36, AngleSide.OpenLeft, "Add favorite", ShowAddFavoriteDialog);
+        add.LayoutParameters = new LinearLayout.LayoutParams(Dp(42), Dp(36));
         heading.AddView(refresh);
+        heading.AddView(add);
         page.AddView(heading);
+
+        page.AddView(CreateServerTableHeader());
 
         var sep = new View(this);
         sep.SetBackgroundColor(LauncherTheme.Separator);
@@ -969,52 +1051,93 @@ public sealed class LauncherActivity : Activity
         scroll.AddView(_listLayout);
         page.AddView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
+        var footerSep = new View(this);
+        footerSep.SetBackgroundColor(LauncherTheme.Separator);
+        page.AddView(footerSep, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 1));
+
         var footer = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        footer.SetGravity(GravityFlags.CenterHorizontal);
-        footer.SetPadding(0, Dp(4), 0, Dp(2));
-        var direct = CreateAngleButton("Direct Connect", 30, 130);
+        footer.SetGravity(GravityFlags.CenterVertical);
+        footer.SetPadding(Dp(12), Dp(6), Dp(12), Dp(8));
+        var direct = CreateAngleButton("Direct Connect", 38, 150, 13f);
+        direct.LayoutParameters = new LinearLayout.LayoutParams(Dp(150), Dp(38));
         direct.Click += (_, _) => ShowDirectConnectDialog();
-        footer.AddView(direct, new LinearLayout.LayoutParams(Dp(130), Dp(30)) { RightMargin = Dp(6) });
+        footer.AddView(direct);
         page.AddView(footer);
 
         RenderServerList();
         return page;
     }
 
+    private View CreateServerTableHeader()
+    {
+        var container = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        header.SetGravity(GravityFlags.CenterVertical);
+        header.SetPadding(Dp(8), 0, Dp(8), 0);
+        header.AddView(new Space(this), new LinearLayout.LayoutParams(Dp(24), ViewGroup.LayoutParams.MatchParent));
+        header.AddView(CreateTableCell("Server", 1f, GravityFlags.Left, 11f, false));
+        header.AddView(CreateTableHeaderSeparator());
+        header.AddView(CreateTableCell("Round", 0f, GravityFlags.Center, 11f, false, Dp(84)));
+        header.AddView(CreateTableHeaderSeparator());
+        header.AddView(CreateTableCell("Players", 0f, GravityFlags.Center, 11f, false, Dp(92)));
+        header.AddView(CreateTableHeaderSeparator());
+        header.AddView(CreateTableCell("", 0f, GravityFlags.Center, 11f, false, Dp(84)));
+        container.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(30)));
+        var line = new View(this);
+        line.SetBackgroundColor(LauncherTheme.ListSeparator);
+        container.AddView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)));
+        return container;
+    }
+
+    private void ShowAddFavoriteDialog()
+    {
+        var input = CreateTextField("ss14://host:port or host:port");
+        var dialog = new AlertDialog.Builder(this);
+        dialog.SetTitle("Add favorite");
+        dialog.SetView(input);
+        dialog.SetPositiveButton("Add", (_, _) =>
+        {
+            var address = input.Text?.Trim();
+            if (string.IsNullOrEmpty(address))
+                return;
+            if (!UriHelper.TryParseSs14Uri(address, out var parsed))
+            {
+                Toast.MakeText(this, "Invalid server address", ToastLength.Short)?.Show();
+                return;
+            }
+            var normalized = parsed.ToString().TrimEnd('/');
+            var hubMatch = _servers.FirstOrDefault(s => string.Equals(s.Address.TrimEnd('/'), normalized, StringComparison.OrdinalIgnoreCase));
+            address = hubMatch?.Address ?? normalized;
+            if (!_storage.IsFavorite(address))
+                _storage.ToggleFavorite(address);
+            _expandedServerAddress = null;
+            RenderServerList();
+        });
+        dialog.SetNegativeButton("Cancel", (_, _) => { });
+        dialog.Show();
+    }
+
     private View BuildServersPage()
     {
         var page = new LinearLayout(this) { Orientation = Orientation.Vertical };
 
-        var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        header.SetGravity(GravityFlags.CenterVertical);
-        var headerChevron = new Space(this);
-        header.AddView(headerChevron, new LinearLayout.LayoutParams(Dp(24), ViewGroup.LayoutParams.MatchParent));
-        header.AddView(CreateTableCell("Server", 1f, GravityFlags.Left, 10f, false));
-        header.AddView(CreateTableHeaderSeparator());
-        header.AddView(CreateTableCell("Round", 0f, GravityFlags.Center, 10f, false, Dp(84)));
-        header.AddView(CreateTableHeaderSeparator());
-        header.AddView(CreateTableCell("Players", 0f, GravityFlags.Center, 10f, false, Dp(92)));
-        header.AddView(CreateTableHeaderSeparator());
-        header.AddView(CreateTableCell("", 0f, GravityFlags.Center, 10f, false, Dp(84)));
-        header.SetPadding(0, 0, Dp(8), 0);
-        page.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(28)));
-        var headerLine = new View(this);
-        headerLine.SetBackgroundColor(Color.Argb(170, 0x57, 0x5B, 0x7F));
-        page.AddView(headerLine, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)));
+        page.AddView(CreateServerTableHeader());
 
         var sep = new View(this);
         sep.SetBackgroundColor(LauncherTheme.Separator);
         page.AddView(sep, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 1));
 
-        _filtersPanel = BuildFiltersPanel(Density);
-        _filtersPanel.Visibility = _filtersVisible ? ViewStates.Visible : ViewStates.Gone;
-        page.AddView(_filtersPanel);
-
+        var listArea = new FrameLayout(this);
         var scroll = new ScrollView(this);
         _listLayout = new LinearLayout(this) { Orientation = Orientation.Vertical };
         _listLayout.SetBackgroundColor(LauncherTheme.RowBase);
         scroll.AddView(_listLayout);
-        page.AddView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
+        listArea.AddView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+
+        _filtersPanel = BuildFiltersPanel(Density);
+        _filtersPanel.Visibility = _filtersVisible ? ViewStates.Visible : ViewStates.Gone;
+        listArea.AddView(_filtersPanel);
+        page.AddView(listArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
         var toolbarSep = new View(this);
         toolbarSep.SetBackgroundColor(LauncherTheme.Separator);
@@ -1022,19 +1145,11 @@ public sealed class LauncherActivity : Activity
 
         var toolbar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         toolbar.SetGravity(GravityFlags.CenterVertical);
-        toolbar.SetPadding(Dp(4), 0, Dp(4), Dp(4));
+        toolbar.SetPadding(Dp(8), Dp(4), Dp(8), Dp(6));
 
-        _searchInput = new EditText(this)
-        {
-            Text = _searchFilter,
-            Hint = "Search by name, address or tag",
-        };
-        _searchInput.SetSingleLine(true);
-        _searchInput.TextSize = 13f;
-        _searchInput.SetTextColor(LauncherTheme.Foreground);
-        _searchInput.SetHintTextColor(LauncherTheme.SubText);
-        _searchInput.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
-        _searchInput.SetPadding(Dp(8), 0, Dp(8), 0);
+        _searchInput = CreateTextField("Search by name, address or tag");
+        _searchInput.Text = _searchFilter;
+        _searchInput.TextSize = 14f;
         var searchBox = _searchInput;
         searchBox.TextChanged += async (_, e) =>
         {
@@ -1053,9 +1168,9 @@ public sealed class LauncherActivity : Activity
         };
         toolbar.AddView(_searchInput, new LinearLayout.LayoutParams(0, Dp(40), 1f) { RightMargin = Dp(8) });
 
-        _filterBtn = new Button(this) { TextSize = 12f };
+        _filterBtn = new Button(this) { Text = "Filters", TextSize = 12f };
         _filterBtn.SetTextColor(LauncherTheme.Foreground);
-        _filterBtn.SetPadding(Dp(12), 0, Dp(12), 0);
+        _filterBtn.SetPadding(Dp(14), 0, Dp(14), 0);
         _filterBtn.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
         _filterBtn.Click += (_, _) =>
         {
@@ -1063,21 +1178,18 @@ public sealed class LauncherActivity : Activity
             if (_filtersPanel != null)
                 _filtersPanel.Visibility = _filtersVisible ? ViewStates.Visible : ViewStates.Gone;
         };
-        toolbar.AddView(_filterBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(40)));
+        toolbar.AddView(_filterBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(40)) { RightMargin = Dp(6) });
 
-        var clear = new Button(this) { Text = "×", TextSize = 18f, ContentDescription = "Clear search" };
+        var clear = new Button(this) { Text = "×", TextSize = 20f, ContentDescription = "Clear search" };
         clear.SetTextColor(LauncherTheme.Foreground);
         clear.SetPadding(0, 0, 0, 0);
-        clear.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
+        clear.Gravity = GravityFlags.Center;
+        clear.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
         clear.Click += (_, _) => _searchInput.Text = string.Empty;
-        toolbar.AddView(clear, 1, new LinearLayout.LayoutParams(Dp(40), Dp(40)) { RightMargin = Dp(6) });
+        toolbar.AddView(clear, new LinearLayout.LayoutParams(Dp(42), Dp(40)) { RightMargin = Dp(6) });
 
-        var refresh = new Button(this) { Text = "↻", TextSize = 20f, ContentDescription = "Refresh servers" };
-        refresh.SetTextColor(LauncherTheme.Foreground);
-        refresh.SetPadding(0, 0, 0, 0);
-        refresh.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        refresh.Click += async (_, _) => await RefreshHubServersAsync();
-        toolbar.AddView(refresh, new LinearLayout.LayoutParams(Dp(48), Dp(40)) { LeftMargin = Dp(2) });
+        var refresh = CreateIconButton("icon-refresh.png", 44, 40, AngleSide.Both, "Refresh servers", () => _ = RefreshHubServersAsync());
+        toolbar.AddView(refresh, new LinearLayout.LayoutParams(Dp(44), Dp(40)));
 
         page.AddView(toolbar);
 
@@ -1093,18 +1205,18 @@ public sealed class LauncherActivity : Activity
         var title = new TextView(this) { Text = "Options", TextSize = 20f };
         title.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         title.SetTextColor(LauncherTheme.NanoGold);
-        title.SetPadding(Dp(4), Dp(2), Dp(4), Dp(2));
+        title.SetPadding(Dp(12), Dp(8), Dp(12), Dp(2));
         page.AddView(title);
 
         var scroll = new ScrollView(this);
         var list = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        list.SetPadding(Dp(4), 0, Dp(4), Dp(4));
+        list.SetPadding(0, 0, 0, Dp(12));
         scroll.AddView(list);
         page.AddView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
 
         var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private)!;
 
-        AddCycleRow(list, "Controls opacity", prefs, "mobile_opacity", 0.6f, new[] { 0.4f, 0.5f, 0.6f, 0.75f, 0.9f }, "%");
+        AddSectionRow(list, "Display");
         AddChoiceRow(list, "Display resolution", prefs, "display_resolution", "native", new[] { "native", "1080p", "900p", "720p" });
         AddChoiceRow(list, "Graphics", prefs, "graphics_quality", "Medium", new[] { "Low", "Medium", "High" });
         AddChoiceRow(list, "Screen frame", prefs, "frame_mode", MobileSafeArea.DefaultMode, new[]
@@ -1114,32 +1226,54 @@ public sealed class LauncherActivity : Activity
             MobileSafeArea.FrameOff,
         });
 
+        AddSectionRow(list, "Controls");
+        AddCycleRow(list, "Controls opacity", prefs, "mobile_opacity", 0.6f, new[] { 0.4f, 0.5f, 0.6f, 0.75f, 0.9f }, "%");
         AddActionRow(list, "Customize controls", () => ShowControlsEditor());
 
+        AddSectionRow(list, "Account");
         AddActionRow(list, "Account settings", () => OnAccountButtonClicked());
-        AddActionRow(list, "Clear content cache", () => ContentCacheManager.ClearAllCache(this, _storage));
+
+        AddSectionRow(list, "About");
         AddActionRow(list, "Logs", () => ShowCrashReporterDialog());
         AddActionRow(list, "Check for updates", () => _ = CheckForUpdatesAsync(true));
+        AddActionRow(list, "Clear content cache", () => ContentCacheManager.ClearAllCache(this, _storage));
         AddActionRow(list, "Website", () => OpenUrl("https://spacestation14.com/"));
         AddActionRow(list, "GitHub", () => OpenUrl("https://github.com/ministation/space-station-14-client"));
 
         return page;
     }
 
+    private void AddSectionRow(LinearLayout list, string title)
+    {
+        var text = new TextView(this) { Text = title, TextSize = 11f };
+        text.SetTextColor(LauncherTheme.SubText);
+        text.SetPadding(Dp(12), Dp(12), Dp(12), Dp(4));
+        list.AddView(text);
+    }
+
+    private Drawable CreateRowBackground()
+    {
+        var states = new StateListDrawable();
+        states.AddState(new[] { global::Android.Resource.Attribute.StatePressed }, new ColorDrawable(LauncherTheme.Separator));
+        states.AddState(Array.Empty<int>(), new ColorDrawable(Color.Transparent));
+        return states;
+    }
+
     private void AddCycleRow(LinearLayout list, string label, ISharedPreferences prefs, string key, float fallback, float[] values, string suffix)
     {
         var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         row.SetGravity(GravityFlags.CenterVertical);
-        row.SetPadding(Dp(4), Dp(2), Dp(4), Dp(2));
-        var text = new TextView(this) { Text = label, TextSize = 12f };
+        row.SetPadding(Dp(12), Dp(4), Dp(12), Dp(4));
+        var text = new TextView(this) { Text = label, TextSize = 14f };
         text.SetTextColor(LauncherTheme.Foreground);
-        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(30), 1f));
+        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(40), 1f));
 
         var current = prefs.GetFloat(key, fallback);
-        var button = new Button(this) { TextSize = 11f };
+        var button = new Button(this) { TextSize = 13f };
         button.SetTextColor(LauncherTheme.Foreground);
+        button.Gravity = GravityFlags.Center;
         button.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        button.SetPadding(Dp(10), 0, Dp(10), 0);
+        button.SetPadding(Dp(12), 0, Dp(12), 0);
         void UpdateLabel()
         {
             button.Text = ((int)Math.Round(current * 100)) + suffix;
@@ -1153,7 +1287,7 @@ public sealed class LauncherActivity : Activity
             prefs.Edit()?.PutFloat(key, current)?.Apply();
             UpdateLabel();
         };
-        row.AddView(button, new LinearLayout.LayoutParams(Dp(76), Dp(30)));
+        row.AddView(button, new LinearLayout.LayoutParams(Dp(92), Dp(36)));
         list.AddView(row);
     }
 
@@ -1161,18 +1295,19 @@ public sealed class LauncherActivity : Activity
     {
         var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         row.SetGravity(GravityFlags.CenterVertical);
-        row.SetPadding(Dp(4), Dp(2), Dp(4), Dp(2));
-        var text = new TextView(this) { Text = label, TextSize = 12f };
+        row.SetPadding(Dp(12), Dp(4), Dp(12), Dp(4));
+        var text = new TextView(this) { Text = label, TextSize = 14f };
         text.SetTextColor(LauncherTheme.Foreground);
-        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(30), 1f));
+        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(40), 1f));
 
         var current = prefs.GetString(key, fallback) ?? fallback;
         if (Array.IndexOf(values, current) < 0)
             current = fallback;
-        var button = new Button(this) { TextSize = 11f };
+        var button = new Button(this) { TextSize = 13f };
         button.SetTextColor(LauncherTheme.Foreground);
+        button.Gravity = GravityFlags.Center;
         button.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        button.SetPadding(Dp(10), 0, Dp(10), 0);
+        button.SetPadding(Dp(12), 0, Dp(12), 0);
         void UpdateLabel() => button.Text = current;
         UpdateLabel();
         button.Click += (_, _) =>
@@ -1183,7 +1318,7 @@ public sealed class LauncherActivity : Activity
             prefs.Edit()?.PutString(key, current)?.Apply();
             UpdateLabel();
         };
-        row.AddView(button, new LinearLayout.LayoutParams(Dp(90), Dp(30)));
+        row.AddView(button, new LinearLayout.LayoutParams(Dp(110), Dp(36)));
         list.AddView(row);
     }
 
@@ -1232,26 +1367,23 @@ public sealed class LauncherActivity : Activity
         // made the list look like a wall of buttons.
         var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         row.SetGravity(GravityFlags.CenterVertical);
-        row.SetPadding(Dp(4), 0, Dp(4), 0);
+        row.SetPadding(Dp(12), 0, Dp(12), 0);
+        row.Background = CreateRowBackground();
         row.Clickable = true;
         row.Click += (_, _) => action();
-        var text = new TextView(this) { Text = label, TextSize = 12f };
+        var text = new TextView(this) { Text = label, TextSize = 14f };
         text.SetTextColor(LauncherTheme.Foreground);
-        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(34), 1f));
-        var chevron = new TextView(this) { Text = ">", TextSize = 12f };
+        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(46), 1f));
+        var chevron = new TextView(this) { Text = "›", TextSize = 20f };
         chevron.SetTextColor(LauncherTheme.SubText);
-        chevron.Gravity = GravityFlags.CenterVertical;
-        row.AddView(chevron, new LinearLayout.LayoutParams(Dp(18), Dp(34)));
+        chevron.Gravity = GravityFlags.CenterVertical | GravityFlags.End;
+        row.AddView(chevron, new LinearLayout.LayoutParams(Dp(20), Dp(46)));
         list.AddView(row);
     }
 
     private void ShowDirectConnectDialog()
     {
-        var input = new EditText(this) { Hint = "ss14://host:port" };
-        input.SetTextColor(LauncherTheme.Foreground);
-        input.SetHintTextColor(LauncherTheme.SubText);
-        input.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
-        input.SetPadding(Dp(8), Dp(4), Dp(8), Dp(4));
+        var input = CreateTextField("ss14://host:port");
 
         var dialog = new AlertDialog.Builder(this);
         dialog.SetTitle("Direct Connect");
@@ -1342,7 +1474,14 @@ public sealed class LauncherActivity : Activity
         IEnumerable<ServerListEntry> items = _servers;
         if (_activeTab == Tab.Home)
         {
-            items = items.Where(s => _storage.IsFavorite(s.Address));
+            var favorites = _servers.Where(s => _storage.IsFavorite(s.Address)).ToList();
+            var known = new HashSet<string>(_servers.Select(s => s.Address), StringComparer.OrdinalIgnoreCase);
+            foreach (var favorite in _storage.Data.Favorites)
+            {
+                if (!known.Contains(favorite))
+                    favorites.Add(new ServerListEntry(favorite, null));
+            }
+            items = favorites;
         }
 
         if (_activeTab == Tab.Servers)
@@ -1406,19 +1545,47 @@ public sealed class LauncherActivity : Activity
 
         if (sorted.Count == 0)
         {
+            var emptyBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            emptyBox.SetGravity(GravityFlags.CenterHorizontal);
+            emptyBox.SetPadding(Dp(16), Dp(28), Dp(16), Dp(28));
+
+            if (_servers.Count == 0 && _refreshingHub)
+            {
+                var spinner = new ProgressBar(this) { Indeterminate = true };
+                spinner.IndeterminateTintList = global::Android.Content.Res.ColorStateList.ValueOf(LauncherTheme.NanoGold);
+                emptyBox.AddView(spinner, new LinearLayout.LayoutParams(Dp(28), Dp(28)) { BottomMargin = Dp(10) });
+            }
+
+            var message = _servers.Count == 0
+                ? _refreshingHub ? "Loading servers…" : _hubLoadFailed
+                    ? "Could not load servers. Check your connection and try again." : "No servers available."
+                : _activeTab == Tab.Home ? "No favorites yet. Add servers from the Servers tab."
+                    : "No matches. Clear the search or change your filters.";
             var empty = new TextView(this)
             {
-                Text = _servers.Count == 0
-                    ? _refreshingHub ? "Loading servers…" : _hubLoadFailed
-                        ? "Could not load servers. Tap refresh to retry." : "No servers available."
-                    : _activeTab == Tab.Home ? "No favorites yet. Add servers from the Servers tab."
-                        : "No matches. Clear the search or change your filters.",
+                Text = message,
                 Gravity = GravityFlags.Center,
                 TextSize = 14f
             };
             empty.SetTextColor(LauncherTheme.SubText);
-            empty.SetPadding(Dp(12), Dp(12), Dp(12), Dp(12));
-            _listLayout.AddView(empty);
+            emptyBox.AddView(empty, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent));
+
+            if (_servers.Count == 0 && !_refreshingHub)
+            {
+                var retry = CreateAngleButton("Retry", 38, 120, 13f);
+                retry.LayoutParameters = new LinearLayout.LayoutParams(Dp(120), Dp(38)) { Gravity = GravityFlags.CenterHorizontal, TopMargin = Dp(12) };
+                retry.Click += (_, _) => _ = RefreshHubServersAsync();
+                emptyBox.AddView(retry);
+            }
+            else if (_servers.Count > 0 && _activeTab == Tab.Home)
+            {
+                var go = CreateAngleButton("Go to Servers", 38, 160, 13f);
+                go.LayoutParameters = new LinearLayout.LayoutParams(Dp(160), Dp(38)) { Gravity = GravityFlags.CenterHorizontal, TopMargin = Dp(12) };
+                go.Click += (_, _) => SwitchTab(Tab.Servers);
+                emptyBox.AddView(go);
+            }
+
+            _listLayout.AddView(emptyBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
             return;
         }
 
@@ -1428,21 +1595,21 @@ public sealed class LauncherActivity : Activity
 
         if (sorted.Count > visible)
         {
-            var more = new Button(this) { Text = "Show more (" + (sorted.Count - visible) + ")", TextSize = 10f };
+            var more = new Button(this) { Text = "Show more (" + (sorted.Count - visible) + ")", TextSize = 12f };
             more.SetTextColor(LauncherTheme.Foreground);
-            more.SetPadding(Dp(10), 0, Dp(10), 0);
+            more.SetPadding(Dp(12), 0, Dp(12), 0);
+            more.Gravity = GravityFlags.Center;
             more.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
             more.Click += (_, _) =>
             {
                 _serverRenderLimit += 50;
                 RenderServerList();
             };
-            _listLayout.AddView(more, new LinearLayout.LayoutParams(Dp(180), Dp(30))
+            _listLayout.AddView(more, new LinearLayout.LayoutParams(Dp(200), Dp(38))
             {
-                Gravity = GravityFlags.Left,
-                LeftMargin = Dp(16),
-                TopMargin = Dp(6),
-                BottomMargin = Dp(8)
+                Gravity = GravityFlags.CenterHorizontal,
+                TopMargin = Dp(8),
+                BottomMargin = Dp(10)
             });
         }
     }
@@ -1458,16 +1625,16 @@ public sealed class LauncherActivity : Activity
 
         var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         header.SetGravity(GravityFlags.CenterVertical);
-        header.SetPadding(0, 0, Dp(8), 0);
-        header.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(48));
+        header.SetPadding(Dp(8), 0, Dp(8), 0);
+        header.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(50));
 
         var chevron = new TextView(this) { Text = isExpanded ? "▾" : "▸", TextSize = 16f };
-        chevron.SetTextColor(isExpanded ? LauncherTheme.Foreground : LauncherTheme.ForegroundMuted);
+        chevron.SetTextColor(isExpanded ? LauncherTheme.NanoGold : LauncherTheme.SubText);
         chevron.Gravity = GravityFlags.Center;
         header.Click += (_, _) => ToggleExpandServer(server.Address);
         header.AddView(chevron, new LinearLayout.LayoutParams(Dp(24), ViewGroup.LayoutParams.MatchParent));
 
-        var name = new TextView(this) { Text = server.StatusData?.Name ?? server.Address, TextSize = 12f };
+        var name = new TextView(this) { Text = server.StatusData?.Name ?? server.Address, TextSize = 14f };
         name.SetTextColor(LauncherTheme.Foreground);
         name.SetSingleLine(true);
         name.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
@@ -1478,7 +1645,7 @@ public sealed class LauncherActivity : Activity
 
         header.AddView(CreateListSeparator());
 
-        var time = new TextView(this) { Text = FormatRoundTime(server.StatusData), TextSize = 12f };
+        var time = new TextView(this) { Text = FormatRoundTime(server.StatusData), TextSize = 13f };
         time.SetTextColor(LauncherTheme.SubText);
         time.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         time.Gravity = GravityFlags.CenterHorizontal | GravityFlags.CenterVertical;
@@ -1490,9 +1657,9 @@ public sealed class LauncherActivity : Activity
 
         var players = server.StatusData?.Players ?? 0;
         var maxPlayers = server.StatusData?.SoftMaxPlayers ?? 0;
-        var playersText = new TextView(this) { Text = server.StatusData == null ? "—" : maxPlayers > 0 ? $"{players}/{maxPlayers}" : players.ToString(), TextSize = 11f };
+        var playersText = new TextView(this) { Text = server.StatusData == null ? "—" : maxPlayers > 0 ? $"{players}/{maxPlayers}" : players.ToString(), TextSize = 13f };
         playersText.SetTextColor(maxPlayers > 0 && players >= maxPlayers
-            ? LauncherTheme.NanoGold : players == 0 ? LauncherTheme.SubText : Color.ParseColor("#84DEBF"));
+            ? LauncherTheme.NanoGold : players == 0 ? LauncherTheme.SubText : LauncherTheme.PlayerOnline);
         playersText.Typeface = Typeface.Monospace;
         playersText.Gravity = GravityFlags.Center;
         playersText.SetSingleLine(true);
@@ -1500,8 +1667,9 @@ public sealed class LauncherActivity : Activity
 
         header.AddView(CreateListSeparator());
 
-        var connect = new Button(this) { Text = "Join", TextSize = 11f };
+        var connect = new Button(this) { Text = "Connect", TextSize = 13f };
         connect.SetTextColor(LauncherTheme.Foreground);
+        connect.Gravity = GravityFlags.Center;
         connect.SetPadding(Dp(6), 0, Dp(6), 0);
         connect.Background = CreateAngleButtonBackground(Dp(8), AngleSide.Both);
         connect.Click += async (_, _) => await StartConnectingAsync(server.Address);
@@ -1536,21 +1704,29 @@ public sealed class LauncherActivity : Activity
         var alternate = _rowAlternates.TryGetValue(server.Address, out var alt) && alt;
         var detailsBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
         detailsBox.SetBackgroundColor(alternate ? LauncherTheme.RowAlternate : LauncherTheme.RowBase);
-        detailsBox.SetPadding(Dp(22), 0, Dp(8), Dp(6));
+        detailsBox.SetPadding(Dp(38), 0, Dp(12), Dp(12));
 
         if (!_serverInfoCache.TryGetValue(server.Address, out var info))
         {
-            var loading = new TextView(this) { Text = "Loading server details...", TextSize = 11f };
+            var loading = new TextView(this) { Text = "Loading server details...", TextSize = 13f };
             loading.SetTextColor(LauncherTheme.SubText);
-            loading.SetPadding(0, Dp(2), 0, Dp(6));
+            loading.SetPadding(0, Dp(2), 0, Dp(8));
             detailsBox.AddView(loading);
+            var loadingFavorite = CreateFavoriteButton(server);
+            detailsBox.AddView(loadingFavorite, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(32))
+            {
+                Gravity = GravityFlags.End,
+                TopMargin = Dp(2),
+                BottomMargin = Dp(2)
+            });
             return detailsBox;
         }
 
-        var description = new TextView(this) { TextSize = 11f };
+        var description = new TextView(this) { TextSize = 13f };
         description.SetTextColor(LauncherTheme.Foreground);
         description.SetTextIsSelectable(true);
-        description.SetPadding(Dp(4), Dp(2), Dp(4), Dp(6));
+        description.SetLineSpacing(0, 1.15f);
+        description.SetPadding(0, Dp(2), 0, Dp(8));
         description.Text = string.IsNullOrWhiteSpace(info.Description)
             ? "No description provided."
             : info.Description.Trim();
@@ -1566,9 +1742,9 @@ public sealed class LauncherActivity : Activity
 
         if (meta.Length > 0)
         {
-            var metaText = new TextView(this) { Text = meta.ToString(), TextSize = 10f };
+            var metaText = new TextView(this) { Text = meta.ToString(), TextSize = 11f };
             metaText.SetTextColor(LauncherTheme.SubText);
-            metaText.SetPadding(Dp(4), 0, Dp(4), Dp(6));
+            metaText.SetPadding(0, 0, 0, Dp(8));
             detailsBox.AddView(metaText);
         }
 
@@ -1585,36 +1761,46 @@ public sealed class LauncherActivity : Activity
                 if (string.IsNullOrEmpty(link.Url))
                     continue;
 
-                var linkButton = new Button(this) { Text = link.Name ?? link.Icon ?? "Link", TextSize = 10f };
+                var linkButton = new Button(this) { Text = link.Name ?? link.Icon ?? "Link", TextSize = 12f };
                 linkButton.SetTextColor(LauncherTheme.Foreground);
-                linkButton.SetPadding(Dp(10), 0, Dp(10), 0);
+                linkButton.Gravity = GravityFlags.Center;
+                linkButton.SetPadding(Dp(12), 0, Dp(12), 0);
                 linkButton.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
                 var url = link.Url;
                 linkButton.Click += (_, _) => OpenUrl(url);
-                linksRow.AddView(linkButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(26)) { RightMargin = Dp(6) });
+                linksRow.AddView(linkButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(32)) { RightMargin = Dp(6) });
             }
         }
         linksScroll.AddView(linksRow);
-        footer.AddView(linksScroll, new LinearLayout.LayoutParams(0, Dp(30), 1f));
+        footer.AddView(linksScroll, new LinearLayout.LayoutParams(0, Dp(34), 1f));
 
+        var favorite = CreateFavoriteButton(server);
+        footer.AddView(favorite, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(32)) { LeftMargin = Dp(6) });
+
+        detailsBox.AddView(footer);
+        return detailsBox;
+    }
+
+    private Button CreateFavoriteButton(ServerListEntry server)
+    {
         var isFav = _storage.IsFavorite(server.Address);
-        var favorite = new Button(this) { Text = isFav ? "★ Remove favorite" : "☆ Add favorite", TextSize = 10f };
+        var favorite = new Button(this) { Text = isFav ? "Remove favorite" : "Add favorite", TextSize = 12f };
         favorite.SetTextColor(isFav ? LauncherTheme.NanoGold : LauncherTheme.Foreground);
-        favorite.SetPadding(Dp(10), 0, Dp(10), 0);
+        favorite.Gravity = GravityFlags.Center;
+        favorite.SetPadding(Dp(12), 0, Dp(12), 0);
         favorite.Background = CreateAngleButtonBackground(Dp(10), AngleSide.OpenRight);
+        SetButtonIcon(favorite, isFav ? "icon-star.png" : "icon-star-outline.png", 16);
         favorite.Click += (_, _) =>
         {
             _storage.ToggleFavorite(server.Address);
             var nowFav = _storage.IsFavorite(server.Address);
-            favorite.Text = nowFav ? "★ Remove favorite" : "☆ Add favorite";
+            favorite.Text = nowFav ? "Remove favorite" : "Add favorite";
             favorite.SetTextColor(nowFav ? LauncherTheme.NanoGold : LauncherTheme.Foreground);
+            SetButtonIcon(favorite, nowFav ? "icon-star.png" : "icon-star-outline.png", 16);
             if (_activeTab == Tab.Home)
                 RenderServerList();
         };
-        footer.AddView(favorite, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(28)) { LeftMargin = Dp(6) });
-
-        detailsBox.AddView(footer);
-        return detailsBox;
+        return favorite;
     }
 
     private void ToggleExpandServer(string address)
@@ -1628,7 +1814,7 @@ public sealed class LauncherActivity : Activity
             if (_renderedServerRows.TryGetValue(_expandedServerAddress, out var prev))
             {
                 prev.Chevron.Text = "▸";
-                prev.Chevron.SetTextColor(LauncherTheme.ForegroundMuted);
+                prev.Chevron.SetTextColor(LauncherTheme.SubText);
                 if (prev.Container.ChildCount > 1)
                 {
                     prev.Container.RemoveViewAt(1);
@@ -1642,7 +1828,7 @@ public sealed class LauncherActivity : Activity
             if (_renderedServerRows.TryGetValue(address, out var cur))
             {
                 cur.Chevron.Text = "▸";
-                cur.Chevron.SetTextColor(LauncherTheme.ForegroundMuted);
+                cur.Chevron.SetTextColor(LauncherTheme.SubText);
                 if (cur.Container.ChildCount > 1)
                 {
                     cur.Container.RemoveViewAt(1);
@@ -1722,95 +1908,75 @@ public sealed class LauncherActivity : Activity
 
     private LinearLayout BuildFiltersPanel(float density)
     {
-        var panel = new LinearLayout(this)
+        var panel = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        panel.SetBackgroundColor(LauncherTheme.Background);
+        panel.SetPadding(Dp(12), Dp(8), Dp(12), Dp(10));
+        panel.LayoutParameters = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
         {
-            Orientation = Orientation.Vertical
+            Gravity = GravityFlags.Bottom
         };
-        panel.SetBackgroundColor(LauncherTheme.PopupBackground);
-        panel.SetPadding((int)(12 * density), (int)(8 * density), (int)(12 * density), (int)(8 * density));
-        panel.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        panel.Elevation = Dp(6);
+        panel.Clickable = true;
 
-        // Language row
-        var langRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        langRow.SetPadding(0, 0, 0, (int)(6 * density));
-        var langLabel = new TextView(this)
-        {
-            Text = "Language:",
-            TextSize = 11,
-            Typeface = Typeface.DefaultBold
-        };
-        langLabel.SetTextColor(LauncherTheme.NanoGold);
-        langLabel.LayoutParameters = new LinearLayout.LayoutParams((int)(75 * density), ViewGroup.LayoutParams.WrapContent);
-        langRow.AddView(langLabel);
+        var topLine = new View(this);
+        topLine.SetBackgroundColor(LauncherTheme.ListSeparator);
+        panel.AddView(topLine, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)));
 
-        langRow.AddView(CreateFilterChip("All", _filterLanguage == "all", density, () => { _filterLanguage = "all"; ApplyFilterChange(); }));
-        langRow.AddView(CreateFilterChip("Russian (RU)", _filterLanguage == "ru", density, () => { _filterLanguage = "ru"; ApplyFilterChange(); }));
-        langRow.AddView(CreateFilterChip("English (EN)", _filterLanguage == "en", density, () => { _filterLanguage = "en"; ApplyFilterChange(); }));
-        panel.AddView(langRow);
+        var title = new TextView(this) { Text = "Filters", TextSize = 11f };
+        title.SetTextColor(LauncherTheme.SubText);
+        title.SetPadding(0, Dp(6), 0, Dp(2));
+        panel.AddView(title);
 
-        // Region row
-        var regRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        regRow.SetPadding(0, 0, 0, (int)(6 * density));
-        var regLabel = new TextView(this)
-        {
-            Text = "Region:",
-            TextSize = 11,
-            Typeface = Typeface.DefaultBold
-        };
-        regLabel.SetTextColor(LauncherTheme.NanoGold);
-        regLabel.LayoutParameters = new LinearLayout.LayoutParams((int)(75 * density), ViewGroup.LayoutParams.WrapContent);
-        regRow.AddView(regLabel);
+        panel.AddView(CreateFilterRow("Language",
+            CreateFilterCheck("All", _filterLanguage == "all", () => { _filterLanguage = "all"; ApplyFilterChange(); }),
+            CreateFilterCheck("Russian (RU)", _filterLanguage == "ru", () => { _filterLanguage = "ru"; ApplyFilterChange(); }),
+            CreateFilterCheck("English (EN)", _filterLanguage == "en", () => { _filterLanguage = "en"; ApplyFilterChange(); })));
 
-        regRow.AddView(CreateFilterChip("All", _filterRegion == "all", density, () => { _filterRegion = "all"; ApplyFilterChange(); }));
-        regRow.AddView(CreateFilterChip("Europe / RU", _filterRegion == "eu", density, () => { _filterRegion = "eu"; ApplyFilterChange(); }));
-        regRow.AddView(CreateFilterChip("North America", _filterRegion == "na", density, () => { _filterRegion = "na"; ApplyFilterChange(); }));
-        panel.AddView(regRow);
+        panel.AddView(CreateFilterRow("Region",
+            CreateFilterCheck("All", _filterRegion == "all", () => { _filterRegion = "all"; ApplyFilterChange(); }),
+            CreateFilterCheck("Europe / RU", _filterRegion == "eu", () => { _filterRegion = "eu"; ApplyFilterChange(); }),
+            CreateFilterCheck("North America", _filterRegion == "na", () => { _filterRegion = "na"; ApplyFilterChange(); })));
 
-        // Options row (Hide empty, Hide full, Reset)
-        var optRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var optLabel = new TextView(this)
-        {
-            Text = "Players:",
-            TextSize = 11,
-            Typeface = Typeface.DefaultBold
-        };
-        optLabel.SetTextColor(LauncherTheme.NanoGold);
-        optLabel.LayoutParameters = new LinearLayout.LayoutParams((int)(75 * density), ViewGroup.LayoutParams.WrapContent);
-        optRow.AddView(optLabel);
-
-        optRow.AddView(CreateFilterChip("Hide Empty", _filterHideEmpty, density, () => { _filterHideEmpty = !_filterHideEmpty; ApplyFilterChange(); }));
-        optRow.AddView(CreateFilterChip("Hide Full", _filterHideFull, density, () => { _filterHideFull = !_filterHideFull; ApplyFilterChange(); }));
-        optRow.AddView(CreateFilterChip("Reset All", false, density, () =>
+        var reset = CreateAngleButton("Reset all", 32, 96, 12f);
+        reset.LayoutParameters = new LinearLayout.LayoutParams(Dp(96), Dp(32)) { LeftMargin = Dp(8) };
+        reset.Click += (_, _) =>
         {
             _filterLanguage = "all";
             _filterRegion = "all";
             _filterHideEmpty = false;
             _filterHideFull = false;
             ApplyFilterChange();
-        }));
-        panel.AddView(optRow);
+        };
+        panel.AddView(CreateFilterRow("Players",
+            CreateFilterCheck("Hide Empty", _filterHideEmpty, () => { _filterHideEmpty = !_filterHideEmpty; ApplyFilterChange(); }),
+            CreateFilterCheck("Hide Full", _filterHideFull, () => { _filterHideFull = !_filterHideFull; ApplyFilterChange(); }),
+            reset));
 
         return panel;
     }
 
-    private Button CreateFilterChip(string text, bool isActive, float density, Action onClick)
+    private LinearLayout CreateFilterRow(string label, params View[] controls)
     {
-        var btn = new Button(this)
-        {
-            Text = text,
-            TextSize = 10,
-            Typeface = isActive ? Typeface.DefaultBold : Typeface.Default
-        };
-        btn.Background = isActive
-            ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3)
-            : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        btn.SetTextColor(isActive ? Color.White : LauncherTheme.Foreground);
-        var lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, (int)(26 * density));
-        lp.SetMargins(0, 0, (int)(6 * density), 0);
-        btn.LayoutParameters = lp;
-        btn.SetPadding((int)(8 * density), 0, (int)(8 * density), 0);
-        btn.Click += (_, _) => onClick();
-        return btn;
+        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        row.SetGravity(GravityFlags.CenterVertical);
+        row.SetPadding(0, Dp(1), 0, Dp(1));
+        var labelView = new TextView(this) { Text = label, TextSize = 12f };
+        labelView.SetTextColor(LauncherTheme.SubText);
+        row.AddView(labelView, new LinearLayout.LayoutParams(Dp(110), Dp(34)));
+        foreach (var control in controls)
+            row.AddView(control);
+        return row;
+    }
+
+    private CheckBox CreateFilterCheck(string text, bool isChecked, Action onClick)
+    {
+        var check = new CheckBox(this) { Text = text, Checked = isChecked, TextSize = 12f };
+        check.SetTextColor(LauncherTheme.Foreground);
+        check.ButtonTintList = global::Android.Content.Res.ColorStateList.ValueOf(LauncherTheme.NanoGold);
+        check.SetPadding(0, 0, Dp(12), 0);
+        check.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(34));
+        check.Click += (_, _) => onClick();
+        return check;
     }
 
     private void ApplyFilterChange()
@@ -1834,8 +2000,8 @@ public sealed class LauncherActivity : Activity
         var hasActiveFilters = _filterLanguage != "all" || _filterRegion != "all" || _filterHideEmpty || _filterHideFull;
         _filterBtn.SetTextColor(hasActiveFilters ? LauncherTheme.NanoGold : LauncherTheme.Foreground);
         _filterBtn.Background = hasActiveFilters
-            ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3)
-            : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
+            ? new AngleDrawable(LauncherTheme.ControlHigh, Dp(10), AngleSide.Both)
+            : CreateAngleButtonBackground(Dp(10), AngleSide.Both);
     }
 
     private string FormatRunLevel(int? runLevel)
@@ -3857,7 +4023,7 @@ public sealed class LauncherActivity : Activity
         catch {}
     }
 
-    public const string CurrentAppVersion = "v1.0.13";
+    public const string CurrentAppVersion = "v1.1.0";
 
 
     public string GetCurrentAppVersion()
@@ -4012,8 +4178,8 @@ public sealed class LauncherActivity : Activity
 
     private static bool IsNewerVersion(string latestTag, string currentTag)
     {
-        var lStr = latestTag.TrimStart('v', 'V').Trim();
-        var cStr = currentTag.TrimStart('v', 'V').Trim();
+        var lStr = NormalizeVersionTag(latestTag);
+        var cStr = NormalizeVersionTag(currentTag);
 
         if (Version.TryParse(lStr, out var lVer) && Version.TryParse(cStr, out var cVer))
         {
@@ -4032,6 +4198,14 @@ public sealed class LauncherActivity : Activity
         }
 
         return string.Compare(latestTag, currentTag, StringComparison.OrdinalIgnoreCase) > 0;
+    }
+
+    private static string NormalizeVersionTag(string tag)
+    {
+        var value = tag.Trim();
+        if (value.StartsWith("android-", StringComparison.OrdinalIgnoreCase))
+            value = value["android-".Length..];
+        return value.TrimStart('v', 'V').Trim();
     }
 
     private void ShowUpdateDialog(GitHubReleaseInfo release, string currentVer)

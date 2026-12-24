@@ -87,6 +87,7 @@ public sealed class LauncherStorage
                     if (data != null)
                     {
                         data.HubUrls = new List<string> { "https://hub.spacestation14.com/" };
+                        data.Favorites = new HashSet<string>(data.Favorites ?? new HashSet<string>(), StringComparer.OrdinalIgnoreCase);
                         Data = data;
                         CheckAndImportAuthJson(dir);
                         Save();
