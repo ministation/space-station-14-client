@@ -2513,10 +2513,10 @@ index b640ebe..103f863 100644
      }
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
 new file mode 100644
-index 0000000..1209745
+index 0000000..a1d53a7
 --- /dev/null
 +++ b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
-@@ -0,0 +1,978 @@
+@@ -0,0 +1,989 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Numerics;
@@ -2626,7 +2626,7 @@ index 0000000..1209745
 +            if (occlude)
 +                BleedMobileLightmap(cells);
 +
-+            FillMobileLightmapPixels();
++            var changed = FillMobileLightmapPixels();
 +
 +            var width = _mobileLightmapWidth;
 +            var height = _mobileLightmapHeight;
@@ -2636,6 +2636,7 @@ index 0000000..1209745
 +                _mobileLightmapTextureWidth != width ||
 +                _mobileLightmapTextureHeight != height)
 +            {
++                changed = true;
 +                _mobileLightmapTexture?.Dispose();
 +                var loadParams = new TextureLoadParameters
 +                {
@@ -2658,10 +2659,14 @@ index 0000000..1209745
 +                _mobileLightmapTextureHeight = height;
 +            }
 +
-+            _mobileLightmapTexture.SetSubImage(
-+                Vector2i.Zero,
-+                new Vector2i(width, height),
-+                pixels.AsSpan(0, cells));
++            // A failed upload must be retried even if the CPU pixels stay identical.
++            if (changed || _mobileLightmapLastFailed)
++            {
++                _mobileLightmapTexture.SetSubImage(
++                    Vector2i.Zero,
++                    new Vector2i(width, height),
++                    pixels.AsSpan(0, cells));
++            }
 +
 +            var shader = loadedShader.Program;
 +            shader.Use();
@@ -3051,8 +3056,9 @@ index 0000000..1209745
 +            }
 +        }
 +
-+        private void FillMobileLightmapPixels()
++        private bool FillMobileLightmapPixels()
 +        {
++            var changed = false;
 +            var width = _mobileLightmapWidth;
 +            var height = _mobileLightmapHeight;
 +            var accum = _mobileLightmapAccum;
@@ -3069,13 +3075,18 @@ index 0000000..1209745
 +                var target = (height - 1 - y) * width;
 +                for (var x = 0; x < width; x++, source += 3)
 +                {
-+                    pixels[target + x] = new Rgba32(
++                    var pixel = new Rgba32(
 +                        ToByte(accum[source]),
 +                        ToByte(accum[source + 1]),
 +                        ToByte(accum[source + 2]),
 +                        solid[y * width + x] ? (byte) 255 : (byte) 0);
++                    ref var previous = ref pixels[target + x];
++                    changed = changed || !previous.Equals(pixel);
++                    previous = pixel;
 +                }
 +            }
++
++            return changed;
 +        }
 +
 +        private static byte ToByte(float value)
@@ -5110,10 +5121,10 @@ index 29c54bc..8d720ce 100644
          void TextEditing(TextEditingEventArgs textEvent);
 diff --git a/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs b/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs
 new file mode 100644
-index 0000000..494a732
+index 0000000..1637c87
 --- /dev/null
 +++ b/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs
-@@ -0,0 +1,1748 @@
+@@ -0,0 +1,1779 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Globalization;
@@ -5780,6 +5791,7 @@ index 0000000..494a732
 +
 +    protected override void ExitedTree()
 +    {
++        ReleaseTouches();
 +        _stateManager.OnStateChanged -= OnClientStateChanged;
 +        base.ExitedTree();
 +    }
@@ -5807,13 +5819,7 @@ index 0000000..494a732
 +
 +        if (!_inGameplay)
 +        {
-+            _thumbstick.ReleaseStick();
-+            _aimStick.ReleaseStick();
-+            foreach (var btn in _allButtons)
-+            {
-+                btn.Release();
-+            }
-+
++            ReleaseTouches();
 +            _combatButton.SetToggleState(false);
 +        }
 +        else
@@ -5822,6 +5828,17 @@ index 0000000..494a732
 +        }
 +
 +        ApplyVisibility();
++    }
++
++    private void ReleaseTouches()
++    {
++        _claimedTouches.Clear();
++        _thumbstick.ReleaseStick();
++        _aimStick.ReleaseStick();
++        foreach (var button in _allButtons)
++            button.Release();
++        foreach (var button in _topButtons)
++            button.Release();
 +    }
 +
 +    private void ApplyVisibility()
@@ -6010,6 +6027,9 @@ index 0000000..494a732
 +    {
 +        base.FrameUpdate(args);
 +
++        if (!_inGameplay || !_combatButton.VisibleInTree)
++            return;
++
 +        _combatSyncTimer -= args.DeltaSeconds;
 +        if (_combatSyncTimer > 0f)
 +            return;
@@ -6023,6 +6043,7 @@ index 0000000..494a732
 +
 +    private void ToggleEditMode()
 +    {
++        ReleaseTouches();
 +        IsEditMode = !IsEditMode;
 +        System.Console.WriteLine($"[MobileEdit] ToggleEditMode now={IsEditMode} buttons={_allButtons.Count}");
 +        MouseFilter = IsEditMode ? MouseFilterMode.Stop : MouseFilterMode.Ignore;
@@ -6105,30 +6126,22 @@ index 0000000..494a732
 +
 +    public bool HandleTouch(TouchFingerEventArgs args)
 +    {
-+        if (!VisibleInTree)
-+            return false;
-+
-+        if (_modalOverlay.Visible || IsEditMode)
-+            return false;
-+
-+        // Content windows (WindowRoot) are drawn above the pad, so they also get
-+        // the touch first. Without this the pad claims taps over an open backpack
-+        // and nothing can be taken out of it: moving items needs real mouse
-+        // events, which only the window path produces.
-+        if (TouchHitsWindow(args.Coordinates))
-+            return false;
-+
 +        switch (args.Action)
 +        {
 +            case TouchFingerAction.Down:
 +            {
-+                // Buttons ride on the stick rim, so they win over the stick under them.
++                // Only a new touch needs hit testing. A captured finger can end over a window.
++                if (!VisibleInTree || _modalOverlay.Visible || IsEditMode || TouchHitsWindow(args.Coordinates))
++                    return false;
++
 +                for (int i = _allButtons.Count - 1; i >= 0; i--)
 +                {
 +                    var btn = _allButtons[i];
 +                    var btnPos = args.Coordinates.Position / btn.UIScale - btn.GlobalPosition;
 +                    if (btn.VisibleInTree && btn.HasPoint(btnPos))
 +                    {
++                        if (_claimedTouches.ContainsValue(btn))
++                            return true;
 +                        _claimedTouches[args.FingerId] = btn;
 +                        btn.OnTouchDown(args.FingerId);
 +                        return true;
@@ -6138,6 +6151,8 @@ index 0000000..494a732
 +                var stickPos = args.Coordinates.Position / _thumbstick.UIScale - _thumbstick.GlobalPosition;
 +                if (_thumbstick.VisibleInTree && _thumbstick.HasPoint(stickPos))
 +                {
++                    if (_claimedTouches.ContainsValue(_thumbstick))
++                        return true;
 +                    _claimedTouches[args.FingerId] = _thumbstick;
 +                    _thumbstick.OnTouchDown(args.FingerId, stickPos);
 +                    return true;
@@ -6146,6 +6161,8 @@ index 0000000..494a732
 +                var aimPos = args.Coordinates.Position / _aimStick.UIScale - _aimStick.GlobalPosition;
 +                if (_aimStick.VisibleInTree && _aimStick.HasPoint(aimPos))
 +                {
++                    if (_claimedTouches.ContainsValue(_aimStick))
++                        return true;
 +                    _claimedTouches[args.FingerId] = _aimStick;
 +                    _aimStick.OnTouchDown(args.FingerId, aimPos);
 +                    return true;
@@ -6156,6 +6173,8 @@ index 0000000..494a732
 +                    var btnPos = args.Coordinates.Position / btn.UIScale - btn.GlobalPosition;
 +                    if (btn.VisibleInTree && btn.HasPoint(btnPos))
 +                    {
++                        if (_claimedTouches.ContainsValue(btn))
++                            return true;
 +                        _claimedTouches[args.FingerId] = btn;
 +                        btn.OnTouchDown(args.FingerId);
 +                        return true;
@@ -6210,7 +6229,30 @@ index 0000000..494a732
 +        Modulate = new Color(1f, 1f, 1f, opacity);
 +
 +        var enabled = _cfg.GetCVar(CVars.MobileTouchControls);
++        if (!enabled)
++            ReleaseTouches();
 +        Visible = enabled;
++
++        // The launcher sends a complete layout, including both sticks. Missing
++        // buttons were removed in the editor. Partial legacy layouts stay usable.
++        var ids = new HashSet<string>(StringComparer.Ordinal);
++        foreach (var entry in _cfg.GetCVar(CVars.MobileControlsPositions).Split(';'))
++        {
++            var at = entry.IndexOf('@');
++            if (at > 0)
++                ids.Add(entry[..at]);
++        }
++
++        var complete = ids.Contains("stick") && ids.Contains("aim");
++        void ShowButton(PojavActionButton button)
++        {
++            button.Visible = complete ? ids.Contains(button.Id)
++                : button != _combatButton && button != _fireButton && button != _swingButton;
++        }
++        foreach (var button in _defaultButtons)
++            ShowButton(button);
++        foreach (var button in _topButtons)
++            ShowButton(button);
 +    }
 +
 +    private void LoadSavedLayout()
