@@ -63,6 +63,9 @@ public sealed class LauncherActivity : Activity
     private List<ServerListEntry> _servers = new();
     private Tab _activeTab = Tab.Home;
     private string _searchFilter = string.Empty;
+    private int _searchRevision;
+    private bool _refreshingHub;
+    private bool _hubLoadFailed;
 
     private Button _accountBtn = default!;
     private Button _tabServersBtn = default!;
@@ -986,15 +989,15 @@ public sealed class LauncherActivity : Activity
         header.SetGravity(GravityFlags.CenterVertical);
         var headerChevron = new Space(this);
         header.AddView(headerChevron, new LinearLayout.LayoutParams(Dp(24), ViewGroup.LayoutParams.MatchParent));
-        header.AddView(CreateTableCell("Server Name", 1f, GravityFlags.Left, 10f, false));
+        header.AddView(CreateTableCell("Server", 1f, GravityFlags.Left, 10f, false));
         header.AddView(CreateTableHeaderSeparator());
-        header.AddView(CreateTableCell("Time", 0f, GravityFlags.Center, 10f, false, Dp(108)));
+        header.AddView(CreateTableCell("Round", 0f, GravityFlags.Center, 10f, false, Dp(84)));
         header.AddView(CreateTableHeaderSeparator());
-        header.AddView(CreateTableCell("Players", 0f, GravityFlags.Center, 10f, false, Dp(128)));
+        header.AddView(CreateTableCell("Players", 0f, GravityFlags.Center, 10f, false, Dp(92)));
         header.AddView(CreateTableHeaderSeparator());
         header.AddView(CreateTableCell("", 0f, GravityFlags.Center, 10f, false, Dp(84)));
-        header.SetPadding(0, 0, Dp(30), 0);
-        page.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(24)));
+        header.SetPadding(0, 0, Dp(8), 0);
+        page.AddView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(28)));
         var headerLine = new View(this);
         headerLine.SetBackgroundColor(Color.Argb(170, 0x57, 0x5B, 0x7F));
         page.AddView(headerLine, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(2)));
@@ -1021,19 +1024,34 @@ public sealed class LauncherActivity : Activity
         toolbar.SetGravity(GravityFlags.CenterVertical);
         toolbar.SetPadding(Dp(4), 0, Dp(4), Dp(4));
 
-        _searchInput = new EditText(this) { Hint = "Search For Servers..." };
+        _searchInput = new EditText(this)
+        {
+            Text = _searchFilter,
+            Hint = "Search by name, address or tag",
+        };
         _searchInput.SetSingleLine(true);
-        _searchInput.TextSize = 11f;
+        _searchInput.TextSize = 13f;
         _searchInput.SetTextColor(LauncherTheme.Foreground);
         _searchInput.SetHintTextColor(LauncherTheme.SubText);
         _searchInput.Background = LauncherTheme.CreateBox(LauncherTheme.PopupBackground, 0, LauncherTheme.StripeEdge, 1);
         _searchInput.SetPadding(Dp(8), 0, Dp(8), 0);
-        _searchInput.TextChanged += (_, e) =>
+        var searchBox = _searchInput;
+        searchBox.TextChanged += async (_, e) =>
         {
+            if (searchBox != _searchInput)
+                return;
             _searchFilter = e?.Text?.ToString() ?? string.Empty;
+            var revision = ++_searchRevision;
+            if (_searchFilter.Length != 0)
+                await Task.Delay(180);
+            if (revision != _searchRevision || searchBox != _searchInput || _activeTab != Tab.Servers ||
+                IsFinishing || IsDestroyed)
+                return;
+            _serverRenderLimit = 60;
+            scroll.ScrollTo(0, 0);
             RenderServerList();
         };
-        toolbar.AddView(_searchInput, new LinearLayout.LayoutParams(0, Dp(30), 1f) { RightMargin = Dp(8) });
+        toolbar.AddView(_searchInput, new LinearLayout.LayoutParams(0, Dp(40), 1f) { RightMargin = Dp(8) });
 
         _filterBtn = new Button(this) { TextSize = 12f };
         _filterBtn.SetTextColor(LauncherTheme.Foreground);
@@ -1045,14 +1063,21 @@ public sealed class LauncherActivity : Activity
             if (_filtersPanel != null)
                 _filtersPanel.Visibility = _filtersVisible ? ViewStates.Visible : ViewStates.Gone;
         };
-        toolbar.AddView(_filterBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(30)));
+        toolbar.AddView(_filterBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, Dp(40)));
 
-        var refresh = new Button(this) { Text = "↻", TextSize = 20f };
+        var clear = new Button(this) { Text = "×", TextSize = 18f, ContentDescription = "Clear search" };
+        clear.SetTextColor(LauncherTheme.Foreground);
+        clear.SetPadding(0, 0, 0, 0);
+        clear.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
+        clear.Click += (_, _) => _searchInput.Text = string.Empty;
+        toolbar.AddView(clear, 1, new LinearLayout.LayoutParams(Dp(40), Dp(40)) { RightMargin = Dp(6) });
+
+        var refresh = new Button(this) { Text = "↻", TextSize = 20f, ContentDescription = "Refresh servers" };
         refresh.SetTextColor(LauncherTheme.Foreground);
         refresh.SetPadding(0, 0, 0, 0);
         refresh.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
         refresh.Click += async (_, _) => await RefreshHubServersAsync();
-        toolbar.AddView(refresh, new LinearLayout.LayoutParams(Dp(48), Dp(30)) { LeftMargin = Dp(2) });
+        toolbar.AddView(refresh, new LinearLayout.LayoutParams(Dp(48), Dp(40)) { LeftMargin = Dp(2) });
 
         page.AddView(toolbar);
 
@@ -1260,6 +1285,12 @@ public sealed class LauncherActivity : Activity
 
     private async Task RefreshHubServersAsync()
     {
+        if (_refreshingHub)
+            return;
+        _refreshingHub = true;
+        _hubLoadFailed = false;
+        if (_servers.Count == 0)
+            RenderServerList();
         try
         {
             var list = await _hubClient.FetchAllServersAsync(_storage.Data.HubUrls);
@@ -1271,7 +1302,14 @@ public sealed class LauncherActivity : Activity
         }
         catch (Exception ex)
         {
+            _hubLoadFailed = true;
             RunOnUiThread(() => Toast.MakeText(this, "Failed to load servers: " + ex.Message, ToastLength.Short)?.Show());
+        }
+        finally
+        {
+            _refreshingHub = false;
+            if (_servers.Count == 0 && !IsDestroyed)
+                RunOnUiThread(RenderServerList);
         }
     }
     private void ShowKeyboard(View view)
@@ -1295,7 +1333,7 @@ public sealed class LauncherActivity : Activity
 
     private void RenderServerList()
     {
-        if (_listLayout == null)
+        if (_listLayout == null || _activeTab is not (Tab.Home or Tab.Servers))
             return;
 
         _listLayout.RemoveAllViews();
@@ -1307,53 +1345,56 @@ public sealed class LauncherActivity : Activity
             items = items.Where(s => _storage.IsFavorite(s.Address));
         }
 
-        if (!string.IsNullOrWhiteSpace(_searchFilter))
+        if (_activeTab == Tab.Servers)
         {
-            var q = _searchFilter.Trim();
-            items = items.Where(s =>
-                (s.StatusData?.Name?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) ||
-                s.Address.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                (s.StatusData?.Tags != null && s.StatusData.Tags.Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase))) ||
-                (_serverInfoCache.TryGetValue(s.Address, out var inf) && (inf.Description?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)));
-        }
-
-        if (_filterLanguage == "ru")
-        {
-            items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
-                t.Equals("lang:ru", StringComparison.OrdinalIgnoreCase) ||
-                t.StartsWith("lang:ru-", StringComparison.OrdinalIgnoreCase)));
-        }
-        else if (_filterLanguage == "en")
-        {
-            items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
-                t.Equals("lang:en", StringComparison.OrdinalIgnoreCase) ||
-                t.StartsWith("lang:en-", StringComparison.OrdinalIgnoreCase)));
-        }
-
-        if (_filterRegion == "eu")
-        {
-            items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
-                t.StartsWith("region:eu", StringComparison.OrdinalIgnoreCase) ||
-                t.Contains("ru_central", StringComparison.OrdinalIgnoreCase) ||
-                t.Contains("luna", StringComparison.OrdinalIgnoreCase)));
-        }
-        else if (_filterRegion == "na")
-        {
-            items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
-                t.StartsWith("region:na", StringComparison.OrdinalIgnoreCase)));
-        }
-
-        if (_filterHideEmpty)
-            items = items.Where(s => (s.StatusData?.Players ?? 0) > 0);
-
-        if (_filterHideFull)
-        {
-            items = items.Where(s =>
+            if (!string.IsNullOrWhiteSpace(_searchFilter))
             {
-                var p = s.StatusData?.Players ?? 0;
-                var max = s.StatusData?.SoftMaxPlayers ?? 0;
-                return max <= 0 || p < max;
-            });
+                var q = _searchFilter.Trim();
+                items = items.Where(s =>
+                    (s.StatusData?.Name?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                    s.Address.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    (s.StatusData?.Tags != null && s.StatusData.Tags.Any(t => t.Contains(q, StringComparison.OrdinalIgnoreCase))) ||
+                    (_serverInfoCache.TryGetValue(s.Address, out var inf) && (inf.Description?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)));
+            }
+
+            if (_filterLanguage == "ru")
+            {
+                items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
+                    t.Equals("lang:ru", StringComparison.OrdinalIgnoreCase) ||
+                    t.StartsWith("lang:ru-", StringComparison.OrdinalIgnoreCase)));
+            }
+            else if (_filterLanguage == "en")
+            {
+                items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
+                    t.Equals("lang:en", StringComparison.OrdinalIgnoreCase) ||
+                    t.StartsWith("lang:en-", StringComparison.OrdinalIgnoreCase)));
+            }
+
+            if (_filterRegion == "eu")
+            {
+                items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
+                    t.StartsWith("region:eu", StringComparison.OrdinalIgnoreCase) ||
+                    t.Contains("ru_central", StringComparison.OrdinalIgnoreCase) ||
+                    t.Contains("luna", StringComparison.OrdinalIgnoreCase)));
+            }
+            else if (_filterRegion == "na")
+            {
+                items = items.Where(s => s.StatusData?.Tags != null && s.StatusData.Tags.Any(t =>
+                    t.StartsWith("region:na", StringComparison.OrdinalIgnoreCase)));
+            }
+
+            if (_filterHideEmpty)
+                items = items.Where(s => (s.StatusData?.Players ?? 0) > 0);
+
+            if (_filterHideFull)
+            {
+                items = items.Where(s =>
+                {
+                    var p = s.StatusData?.Players ?? 0;
+                    var max = s.StatusData?.SoftMaxPlayers ?? 0;
+                    return max <= 0 || p < max;
+                });
+            }
         }
 
         var sorted = items.OrderByDescending(s => s.StatusData?.Players ?? 0).ToList();
@@ -1367,10 +1408,13 @@ public sealed class LauncherActivity : Activity
         {
             var empty = new TextView(this)
             {
-                Text = _activeTab == Tab.Home
-                    ? "No favorites yet. Add servers from the Servers tab."
-                    : _servers.Count == 0 ? "Loading server list..." : "No servers match the filters.",
-                TextSize = 12f
+                Text = _servers.Count == 0
+                    ? _refreshingHub ? "Loading servers…" : _hubLoadFailed
+                        ? "Could not load servers. Tap refresh to retry." : "No servers available."
+                    : _activeTab == Tab.Home ? "No favorites yet. Add servers from the Servers tab."
+                        : "No matches. Clear the search or change your filters.",
+                Gravity = GravityFlags.Center,
+                TextSize = 14f
             };
             empty.SetTextColor(LauncherTheme.SubText);
             empty.SetPadding(Dp(12), Dp(12), Dp(12), Dp(12));
@@ -1414,55 +1458,54 @@ public sealed class LauncherActivity : Activity
 
         var header = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         header.SetGravity(GravityFlags.CenterVertical);
-        header.SetPadding(0, 0, Dp(30), 0);
-        header.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(30));
+        header.SetPadding(0, 0, Dp(8), 0);
+        header.LayoutParameters = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(48));
 
-        var chevron = new TextView(this) { Text = isExpanded ? "▾" : "▸", TextSize = 9f };
+        var chevron = new TextView(this) { Text = isExpanded ? "▾" : "▸", TextSize = 16f };
         chevron.SetTextColor(isExpanded ? LauncherTheme.Foreground : LauncherTheme.ForegroundMuted);
         chevron.Gravity = GravityFlags.Center;
-        chevron.Clickable = true;
-        chevron.Click += (_, _) => ToggleExpandServer(server.Address);
+        header.Click += (_, _) => ToggleExpandServer(server.Address);
         header.AddView(chevron, new LinearLayout.LayoutParams(Dp(24), ViewGroup.LayoutParams.MatchParent));
 
-        var name = new TextView(this) { Text = server.StatusData?.Name ?? server.Address, TextSize = 11f };
+        var name = new TextView(this) { Text = server.StatusData?.Name ?? server.Address, TextSize = 12f };
         name.SetTextColor(LauncherTheme.Foreground);
         name.SetSingleLine(true);
         name.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         name.Gravity = GravityFlags.CenterVertical;
         name.SetPadding(Dp(6), 0, Dp(6), 0);
-        name.Clickable = true;
-        name.Click += (_, _) => ToggleExpandServer(server.Address);
+        name.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
         header.AddView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent, 1f));
 
         header.AddView(CreateListSeparator());
 
-        var time = new TextView(this) { Text = FormatRoundTime(server.StatusData), TextSize = 11f };
-        time.SetTextColor(LauncherTheme.Foreground);
+        var time = new TextView(this) { Text = FormatRoundTime(server.StatusData), TextSize = 12f };
+        time.SetTextColor(LauncherTheme.SubText);
         time.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
-        time.Gravity = GravityFlags.Right | GravityFlags.CenterVertical;
-        time.SetPadding(0, 0, Dp(8), 0);
+        time.Gravity = GravityFlags.CenterHorizontal | GravityFlags.CenterVertical;
+        time.SetPadding(0, 0, 0, 0);
         time.SetSingleLine(true);
-        header.AddView(time, new LinearLayout.LayoutParams(Dp(108), ViewGroup.LayoutParams.MatchParent));
+        header.AddView(time, new LinearLayout.LayoutParams(Dp(84), ViewGroup.LayoutParams.MatchParent));
 
         header.AddView(CreateListSeparator());
 
         var players = server.StatusData?.Players ?? 0;
         var maxPlayers = server.StatusData?.SoftMaxPlayers ?? 0;
-        var playersText = new TextView(this) { Text = players + " / " + maxPlayers, TextSize = 10.5f };
-        playersText.SetTextColor(LauncherTheme.Foreground);
+        var playersText = new TextView(this) { Text = server.StatusData == null ? "—" : maxPlayers > 0 ? $"{players}/{maxPlayers}" : players.ToString(), TextSize = 11f };
+        playersText.SetTextColor(maxPlayers > 0 && players >= maxPlayers
+            ? LauncherTheme.NanoGold : players == 0 ? LauncherTheme.SubText : Color.ParseColor("#84DEBF"));
         playersText.Typeface = Typeface.Monospace;
         playersText.Gravity = GravityFlags.Center;
         playersText.SetSingleLine(true);
-        header.AddView(playersText, new LinearLayout.LayoutParams(Dp(128), ViewGroup.LayoutParams.MatchParent));
+        header.AddView(playersText, new LinearLayout.LayoutParams(Dp(92), ViewGroup.LayoutParams.MatchParent));
 
         header.AddView(CreateListSeparator());
 
-        var connect = new Button(this) { Text = "Connect", TextSize = 10.5f };
+        var connect = new Button(this) { Text = "Join", TextSize = 11f };
         connect.SetTextColor(LauncherTheme.Foreground);
         connect.SetPadding(Dp(6), 0, Dp(6), 0);
         connect.Background = CreateAngleButtonBackground(Dp(8), AngleSide.Both);
         connect.Click += async (_, _) => await StartConnectingAsync(server.Address);
-        header.AddView(connect, new LinearLayout.LayoutParams(Dp(84), Dp(26)));
+        header.AddView(connect, new LinearLayout.LayoutParams(Dp(84), Dp(40)));
 
         container.AddView(header);
         _renderedServerRows[server.Address] = (container, chevron, server);
@@ -2001,7 +2044,7 @@ public sealed class LauncherActivity : Activity
         var topPanel = new LinearLayout(this) { Orientation = Orientation.Vertical };
         topPanel.SetBackgroundColor(Color.ParseColor("#E6101014"));
 
-        var title = new TextView(this) { Text = "Drag to move, tap to select, slider to resize, then Save", TextSize = 12 };
+        var title = new TextView(this) { Text = "Drag to move or tap to resize or remove. Save to apply.", TextSize = 12 };
         title.SetTextColor(LauncherTheme.NanoGold);
         title.SetPadding(Dp(12), Dp(8), Dp(12), Dp(6));
         topPanel.AddView(title);
@@ -2036,6 +2079,36 @@ public sealed class LauncherActivity : Activity
 
         var bar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         bar.SetPadding(Dp(8), Dp(2), Dp(8), Dp(6));
+        var remove = new Button(this) { Text = "Remove", TextSize = 11, Enabled = false };
+        remove.SetTextColor(Color.ParseColor("#FFB5AB"));
+        remove.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
+        remove.Click += (_, _) => editor.RemoveSelected();
+        bar.AddView(remove, new LinearLayout.LayoutParams(0, Dp(36), 1f));
+
+        var restore = new Button(this) { Text = "Add button", TextSize = 11 };
+        restore.SetTextColor(LauncherTheme.NanoGold);
+        restore.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
+        restore.Click += (_, _) =>
+        {
+            var hidden = editor.HiddenButtons();
+            if (hidden.Length == 0)
+                return;
+
+            var picker = new AlertDialog.Builder(this);
+            picker.SetTitle("Add button");
+            picker.SetItems(hidden.Select(item => item.label).ToArray(),
+                (_, e) => editor.Restore(hidden[e.Which].id));
+            picker.Show();
+        };
+        void UpdateButtons()
+        {
+            remove.Enabled = editor.CanRemove;
+            restore.Enabled = editor.HiddenButtons().Length != 0;
+        }
+        editor.SelectionChanged += UpdateButtons;
+        UpdateButtons();
+        bar.AddView(restore, new LinearLayout.LayoutParams(0, Dp(36), 1f));
+
         var resetBtn = new Button(this) { Text = "Reset", TextSize = 11 };
         resetBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
         resetBtn.SetTextColor(LauncherTheme.Foreground);
@@ -2166,6 +2239,42 @@ public sealed class LauncherActivity : Activity
         public event Action? SelectionChanged;
         public string SelectedLabel => _selected?.Label ?? "none";
         public bool HasSelection => _selected != null;
+        private const string HiddenKey = "mobile_hidden_buttons";
+        private const string DefaultHidden = "combat;fire;swing";
+        private readonly HashSet<string> _hidden;
+
+        private static HashSet<string> ReadHidden(ISharedPreferences? prefs)
+        {
+            var saved = prefs?.GetString(HiddenKey, DefaultHidden) ?? DefaultHidden;
+            var hidden = new HashSet<string>(saved.Split(';', StringSplitOptions.RemoveEmptyEntries));
+            hidden.Remove("stick");
+            hidden.Remove("aim");
+            return hidden;
+        }
+
+        public bool CanRemove => _selected != null && _selected.Id is not ("stick" or "aim");
+
+        public (string id, string label)[] HiddenButtons() => Defaults
+            .Where(item => _hidden.Contains(item.id)).Select(item => (item.id, item.label)).ToArray();
+
+        public void RemoveSelected()
+        {
+            if (!CanRemove || _selected == null)
+                return;
+            _hidden.Add(_selected.Id);
+            _selected = _dragging = null;
+            SelectionChanged?.Invoke();
+            Invalidate();
+        }
+
+        public void Restore(string id)
+        {
+            if (!_hidden.Remove(id))
+                return;
+            _selected = _items.Find(item => item.Id == id);
+            SelectionChanged?.Invoke();
+            Invalidate();
+        }
 
         private static float DefaultRadius(string id)
         {
@@ -2196,6 +2305,7 @@ public sealed class LauncherActivity : Activity
         public PadEditorView(Context context, ISharedPreferences? prefs, string saved, float density) : base(context)
         {
             _prefs = prefs;
+            _hidden = ReadHidden(prefs);
             _density = density;
             UpdateScreenFrame();
             ResetItems();
@@ -2283,7 +2393,9 @@ public sealed class LauncherActivity : Activity
         {
             ResetItems();
             _selected = null;
-            _prefs?.Edit()?.Remove("mobile_positions")?.PutInt("mobile_positions_layout", LayoutVersion)?.Apply();
+            _dragging = null;
+            _hidden.Clear();
+            _hidden.UnionWith(DefaultHidden.Split(';'));
             SelectionChanged?.Invoke();
             Invalidate();
         }
@@ -2311,6 +2423,7 @@ public sealed class LauncherActivity : Activity
             }
             var serialized = string.Join(";", entries);
             _prefs?.Edit()?
+                .PutString(HiddenKey, string.Join(";", _hidden))?
                 .PutString("mobile_positions", serialized)?
                 .PutInt("mobile_positions_layout", LayoutVersion)?
                 .Apply();
@@ -2350,8 +2463,11 @@ public sealed class LauncherActivity : Activity
                 ? ClampFrame(screenW, screenH, insets)
                 : (Left: 0f, Top: 0f, Right: 0f, Bottom: 0f);
             var entries = new List<string>();
+            var hidden = ReadHidden(prefs);
             foreach (var (id, _, fx, fy, radius) in Defaults)
             {
+                if (hidden.Contains(id))
+                    continue;
                 var item = byId.TryGetValue(id, out var savedItem) ? savedItem : (Fx: fx, Fy: fy, R: radius);
                 var outFx = item.Fx;
                 var outFy = item.Fy;
@@ -2419,6 +2535,8 @@ public sealed class LauncherActivity : Activity
 
             foreach (var item in _items)
             {
+                if (_hidden.Contains(item.Id))
+                    continue;
                 var radiusPx = item.Radius * _screenH;
                 var isStick = item.Id == "stick" || item.Id == "aim";
                 var clamped = ClampToSafe(new Vector2(item.Fx * _screenW, item.Fy * _screenH), radiusPx);
@@ -2701,6 +2819,8 @@ public sealed class LauncherActivity : Activity
                     PadItem? found = null;
                     foreach (var item in _items)
                     {
+                        if (_hidden.Contains(item.Id))
+                            continue;
                         var itemRadius = item.Radius * _screenH;
                         var itemCenter = ClampToSafe(
                             new Vector2(item.Fx * _screenW, item.Fy * _screenH), itemRadius);
