@@ -3,9 +3,11 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.Loader;
 using Android.App;
 using Android.OS;
 using Android.Views;
+using Content.Android.Launcher.Services;
 using SDLActivity = ppysdl::Org.Libsdl.App.SDLActivity;
 
 [assembly: UsesPermission(Android.Manifest.Permission.Internet)]
@@ -492,15 +494,14 @@ namespace Content.Android
 
                 AppDomain.CurrentDomain.AssemblyResolve += (sender, args) =>
                 {
-                    var name = new AssemblyName(args.Name).Name;
-                    foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                    try
                     {
-                        if (assembly.GetName().Name == name)
-                        {
-                            return assembly;
-                        }
+                        return ResolveEngineAssembly(new AssemblyName(args.Name));
                     }
-                    return null;
+                    catch
+                    {
+                        return null;
+                    }
                 };
 
                 try
@@ -525,47 +526,212 @@ namespace Content.Android
         public static string? LaunchUserId;
         public static string? LaunchPubKey;
         public static readonly System.Collections.Generic.Dictionary<string, string> LaunchBuildCVars = new();
+        public static string? LaunchEngineDir;
+        public static string? LaunchEngineVersion;
 
-        private static void EnsureResourcesExtracted(string? filesDir)
+        private static readonly object EngineResolveLock = new();
+        private static readonly Dictionary<string, Assembly> EngineAssemblyCache = new(StringComparer.OrdinalIgnoreCase);
+        private static string? _engineDir;
+        private static string? _engineVersion;
+        private static Assembly? _robustShared;
+        private static Assembly? _robustClient;
+        private static int _engineResolversInstalled;
+
+        private static void InstallEngineResolvers()
+        {
+            if (Interlocked.Exchange(ref _engineResolversInstalled, 1) == 1)
+                return;
+
+            // Managed engine dependencies that are not bundled in the APK come from the engine dir.
+            AssemblyLoadContext.Default.Resolving += (_, name) => ResolveEngineAssembly(name);
+        }
+
+        private static Assembly? ResolveEngineAssembly(AssemblyName name)
+        {
+            if (string.IsNullOrEmpty(name.Name))
+                return null;
+
+            lock (EngineResolveLock)
+            {
+                if (EngineAssemblyCache.TryGetValue(name.Name, out var cached))
+                    return cached;
+
+                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (string.Equals(assembly.GetName().Name, name.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        EngineAssemblyCache[name.Name] = assembly;
+                        return assembly;
+                    }
+                }
+
+                var dir = _engineDir;
+                if (string.IsNullOrEmpty(dir))
+                    return null;
+
+                var path = Path.Combine(dir, name.Name + ".dll");
+                if (!File.Exists(path))
+                    return null;
+
+                try
+                {
+                    var loaded = AssemblyLoadContext.Default.LoadFromAssemblyPath(path);
+                    EngineAssemblyCache[name.Name] = loaded;
+                    return loaded;
+                }
+                catch (Exception ex)
+                {
+                    global::Android.Util.Log.Warn("SS14Engine", $"Failed to resolve engine assembly {name.Name} from {path}: {ex.Message}");
+                    CrashReporter.AppendLauncherLog("Engine", $"resolve failed {name.Name}: {ex.Message}");
+                    return null;
+                }
+            }
+        }
+
+        private static Assembly LoadEngineRootAssembly(string path)
+        {
+            lock (EngineResolveLock)
+            {
+                var fullPath = Path.GetFullPath(path);
+                var name = Path.GetFileNameWithoutExtension(fullPath);
+                if (EngineAssemblyCache.TryGetValue(name, out var existing))
+                    return existing;
+
+                var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(fullPath);
+                EngineAssemblyCache[name] = assembly;
+                return assembly;
+            }
+        }
+
+        private static void InvalidateBrokenStoreEngine(string? engineDir, string? engineVersion)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(engineDir) || string.IsNullOrWhiteSpace(engineVersion))
+                    return;
+                if (!EngineStore.TryGetInstalled(engineVersion, out var installed))
+                    return;
+                if (string.Equals(Path.GetFullPath(installed), Path.GetFullPath(engineDir), StringComparison.Ordinal))
+                    EngineStore.InvalidateInstalled(engineVersion);
+            }
+            catch
+            {
+                // Best effort: next connect will retry the download anyway when files are missing.
+            }
+        }
+
+        private static bool TryLoadEngine(string? engineDir, string? engineVersion, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(engineDir))
+                {
+                    error = "No engine_dir was provided (start the game from the launcher).";
+                    return false;
+                }
+
+                var fullDir = Path.GetFullPath(engineDir);
+                if (!Directory.Exists(fullDir))
+                {
+                    error = $"Engine directory does not exist: {fullDir}";
+                    return false;
+                }
+
+                foreach (var required in new[] { "Robust.Shared.dll", "Robust.Client.dll", "resources.zip" })
+                {
+                    var requiredPath = Path.Combine(fullDir, required);
+                    if (!File.Exists(requiredPath) || new FileInfo(requiredPath).Length == 0)
+                    {
+                        error = $"Engine directory is incomplete (missing {required}): {fullDir}";
+                        return false;
+                    }
+                }
+
+                _engineDir = fullDir;
+                _engineVersion = string.IsNullOrWhiteSpace(engineVersion)
+                    ? Path.GetFileName(fullDir.TrimEnd(Path.DirectorySeparatorChar)) ?? "unknown"
+                    : engineVersion!.Trim();
+
+                InstallEngineResolvers();
+                _robustShared = LoadEngineRootAssembly(Path.Combine(fullDir, "Robust.Shared.dll"));
+                _robustClient = LoadEngineRootAssembly(Path.Combine(fullDir, "Robust.Client.dll"));
+
+                global::Android.Util.Log.Info("SS14Engine", $"Engine {_engineVersion} loaded from {fullDir}");
+                CrashReporter.AppendLauncherLog("Engine", $"MainActivity loaded engine {_engineVersion} from {fullDir}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Failed to load engine from '{engineDir}': {ex.Message}";
+                global::Android.Util.Log.Error("SS14Engine", error);
+                CrashReporter.AppendLauncherLog("Engine", $"MainActivity load failed: {error}");
+                InvalidateBrokenStoreEngine(engineDir, engineVersion);
+                return false;
+            }
+        }
+
+        private void RedirectToLauncher(string reason)
+        {
+            try
+            {
+                global::Android.Util.Log.Error("SS14Engine", $"Engine not ready, opening launcher: {reason}");
+                CrashReporter.AppendLauncherLog("Engine", $"MainActivity redirect: {reason}");
+                global::Android.Widget.Toast.MakeText(this, "Engine is not ready. Opening launcher...", global::Android.Widget.ToastLength.Short)?.Show();
+                var intent = new global::Android.Content.Intent(this, typeof(LauncherActivity));
+                intent.AddFlags(global::Android.Content.ActivityFlags.ClearTop | global::Android.Content.ActivityFlags.SingleTop);
+                StartActivity(intent);
+            }
+            catch (Exception ex)
+            {
+                global::Android.Util.Log.Error("SS14Engine", $"Redirect to launcher failed: {ex}");
+            }
+            Finish();
+        }
+
+        private static void EnsureResourcesExtracted(string? filesDir, string? engineDir, string? engineVersion)
         {
             if (string.IsNullOrEmpty(filesDir))
                 filesDir = AppStorage.FilesDir;
             var zipFile = Path.Combine(filesDir, "resources.zip");
             var verFile = Path.Combine(filesDir, "resources.version");
             var currentVer = typeof(MainActivity).Assembly.GetName().Version?.ToString() ?? "1.3.0";
+            var resolvedEngineVersion = string.IsNullOrWhiteSpace(engineVersion)
+                ? Path.GetFileName((engineDir ?? string.Empty).TrimEnd(Path.DirectorySeparatorChar))
+                : engineVersion!.Trim();
+            if (string.IsNullOrEmpty(resolvedEngineVersion))
+                resolvedEngineVersion = "unknown";
+            var marker = $"{resolvedEngineVersion}|{currentVer}";
             try
             {
-                if (!File.Exists(zipFile) || new FileInfo(zipFile).Length == 0 || !File.Exists(verFile) || File.ReadAllText(verFile).Trim() != currentVer)
+                var engineZip = string.IsNullOrEmpty(engineDir) ? null : Path.Combine(engineDir, "resources.zip");
+                var upToDate = File.Exists(zipFile) && new FileInfo(zipFile).Length > 0 &&
+                               File.Exists(verFile) &&
+                               string.Equals(File.ReadAllText(verFile).Trim(), marker, StringComparison.Ordinal);
+                if (upToDate && engineZip != null && File.Exists(engineZip))
+                    upToDate = new FileInfo(zipFile).Length == new FileInfo(engineZip).Length;
+                if (upToDate)
+                    return;
+
+                if (engineZip == null || !File.Exists(engineZip) || new FileInfo(engineZip).Length == 0)
                 {
-                    var assembly = typeof(MainActivity).Assembly;
-                    var resourceName = "Content.Android.resources.zip";
-                    var names = assembly.GetManifestResourceNames();
-                    foreach (var name in names)
-                    {
-                        if (name.EndsWith("resources.zip"))
-                        {
-                            resourceName = name;
-                            break;
-                        }
-                    }
-                    using var inStream = assembly.GetManifestResourceStream(resourceName);
-                    if (inStream != null)
-                    {
-                        Directory.CreateDirectory(filesDir);
-                        var tempFile = zipFile + ".tmp";
-                        using (var outStream = File.Create(tempFile))
-                        {
-                            inStream.CopyTo(outStream);
-                        }
-                        File.Move(tempFile, zipFile, true);
-                        File.WriteAllText(verFile, currentVer);
-                        global::Android.Util.Log.Info("SS14_LOG", $"Extracted fresh resources.zip ({new FileInfo(zipFile).Length} bytes) for version {currentVer}");
-                    }
+                    global::Android.Util.Log.Error("SS14_LOG", $"Engine resources.zip not found at {engineZip}; keeping existing resources");
+                    CrashReporter.AppendLauncherLog("Resources", $"missing engine resources.zip at {engineZip}");
+                    return;
                 }
+
+                Directory.CreateDirectory(filesDir);
+                var tempFile = zipFile + ".tmp";
+                File.Copy(engineZip, tempFile, true);
+                File.Move(tempFile, zipFile, true);
+                File.WriteAllText(verFile, marker);
+                global::Android.Util.Log.Info("SS14_LOG", $"Copied engine resources.zip ({new FileInfo(zipFile).Length} bytes) for {marker}");
+                CrashReporter.AppendLauncherLog("Resources", $"copied resources.zip {marker} bytes={new FileInfo(zipFile).Length}");
             }
             catch (Exception ex)
             {
                 global::Android.Util.Log.Error("SS14_LOG", $"Failed to ensure resources extracted: {ex}");
+                CrashReporter.AppendLauncherLog("Resources", $"copy failed: {ex.Message}");
             }
         }
 
@@ -586,6 +752,18 @@ namespace Content.Android
                 VolumeControlStream = global::Android.Media.Stream.Music;
             }
             catch { }
+
+            LaunchEngineDir = Intent?.GetStringExtra("engine_dir") ?? LaunchEngineDir;
+            LaunchEngineVersion = Intent?.GetStringExtra("engine_version") ?? LaunchEngineVersion;
+            // Native zstd/sodium must be loaded and mapped before the engine assemblies pull SharpZstd.
+            Content.Android.Launcher.Api.AczClient.InitNative();
+            if (!TryLoadEngine(LaunchEngineDir, LaunchEngineVersion, out var engineError))
+            {
+                // Android requires calling through to super.onCreate even when the activity finishes here.
+                base.OnCreate(savedInstanceState);
+                RedirectToLauncher(engineError);
+                return;
+            }
 
             try
             {
@@ -659,18 +837,15 @@ namespace Content.Android
                     $"resolution={Intent?.GetStringExtra("display_resolution") ?? "native"} " +
                     $"lightmap={LaunchBuildCVars.GetValueOrDefault("light.mobile_lightmap")} " +
                     $"pad_layout={padLayout}");
-
-                Assembly.Load("Robust.Shared");
-                Assembly.Load("Robust.Client");
             }
             catch (Exception ex)
             {
-                LogCrash("OnCreateLoadAssemblies", ex);
+                LogCrash("OnCreateExtras", ex);
             }
 
             try
             {
-                EnsureResourcesExtracted(FilesDir?.AbsolutePath);
+                EnsureResourcesExtracted(FilesDir?.AbsolutePath, _engineDir, _engineVersion);
             }
             catch (Exception ex)
             {
@@ -1061,6 +1236,12 @@ namespace Content.Android
 
         protected override void Main()
         {
+            if (_robustShared == null || _robustClient == null)
+            {
+                global::Android.Util.Log.Error("SS14Launch", "Main() skipped: engine assemblies are not loaded.");
+                return;
+            }
+
             try
             {
                 var filesDir = AppStorage.FilesDir;
@@ -1078,10 +1259,10 @@ namespace Content.Android
                     global::Android.Util.Log.Error("SS14_LOG", $"Failed to redirect console: {ex}");
                 }
 
-                var robustShared = Assembly.Load("Robust.Shared");
-                if (robustShared == null) throw new Exception("robustShared assembly is null");
-                var robustClient = Assembly.Load("Robust.Client");
-                if (robustClient == null) throw new Exception("robustClient assembly is null");
+                var robustShared = _robustShared;
+                if (robustShared == null) throw new Exception("Robust.Shared assembly is not loaded; launch the game from the launcher.");
+                var robustClient = _robustClient;
+                if (robustClient == null) throw new Exception("Robust.Client assembly is not loaded; launch the game from the launcher.");
 
                 var programSharedType = robustShared.GetType("Robust.Shared.ProgramShared");
                 if (programSharedType == null)
@@ -1261,7 +1442,7 @@ namespace Content.Android
                 optsType?.GetProperty("Sandboxing")?.SetValue(options, false);
 
                 // Load content assemblies into the default ALC (Assembly.LoadFrom), like the PC client.
-                // Engine assemblies come from the APK, content assemblies from FilesDir.
+                // Engine assemblies come from the downloaded engine bundle, content from the mounted server content.
                 var contentStart = true;
                 global::Android.Util.Log.Info("SS14Launch", $"[Main] Starting GameController: contentStart={contentStart}, hasZip={hasZip}, mountZip={mountZip}, connectAddr={connectAddr}, user={username}");
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Собирает APK Android-клиента Mini Station (настоящий движок RobustToolbox + контент Mini Station).
+# Собирает APK Android-лаунчера Mini Station. Движок в APK не входит: лаунчер
+# скачивает Android-бандл под версию движка сервера из android/engine/manifest.json
+# (см. android/scripts/build-engine-bundle.sh и upload-engine.sh).
 #
 # Требования: .NET 10 SDK + workload android, Android SDK (platform 36, build-tools 36),
 # JDK 21, собранные нативные библиотеки (android/scripts/build-native-libs.sh для arm64-v8a и x86_64).
@@ -10,12 +12,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CONFIG="${1:-Release}"
 PROJECT="$ROOT/android/host/Content.Android.csproj"
-ENGINE="$ROOT/vendor/RobustToolbox"
 
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
 export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
 
-[ -d "$ENGINE" ] || { echo "engine missing: run android/scripts/fetch-engine.sh first" >&2; exit 1; }
 for abi in arm64-v8a x86_64; do
     [ -d "$ROOT/android/native/$abi" ] || {
         echo "native libs missing for $abi: run android/scripts/build-native-libs.sh $abi" >&2
@@ -26,8 +26,6 @@ for abi in arm64-v8a x86_64; do
     cp -f "$ROOT/android/native/$abi"/*.so "$ROOT/android/host/lib/$abi/"
 done
 
-# TargetOS=Android обязателен: без него движок компилируется с FREEDESKTOP-ветками
-# (fontconfig и desktop-пути) и ведёт себя неправильно на Android.
 dotnet build "$PROJECT" \
     -c "$CONFIG" \
     -f net10.0-android \
@@ -48,10 +46,15 @@ OUT="$(dirname "$APK")/space-station.apk"
 [ "$APK" = "$OUT" ] || mv -f "$APK" "$OUT"
 APK="$OUT"
 
-# Проверка, что в движок не уехала FREEDESKTOP-ветка.
-if strings "$ROOT/android/host/bin/$CONFIG/net10.0-android/Robust.Client.dll" 2>/dev/null | grep -q SystemFontManagerFontconfig; then
-    echo "ERROR: engine built with FREEDESKTOP branch, expected ANDROID" >&2
+# Движок теперь качается под версию сервера, поэтому его сборок в APK быть не должно.
+APK_CONTENTS="$(unzip -l "$APK")"
+if grep -qE "lib_(Robust\.Client|Robust\.Shared)\.dll\.so|Robust\.Client\.dll" <<<"$APK_CONTENTS"; then
+    echo "ERROR: engine assemblies must not be bundled in the APK" >&2
     exit 1
 fi
+# APK collects the android-arm64 ABI (RuntimeIdentifiers=android-arm64), as before.
+for so in libSDL3.so libopenal.so libsodium.so libzstd.so; do
+    grep -q "lib/arm64-v8a/$so" <<<"$APK_CONTENTS" || { echo "ERROR: APK missing lib/arm64-v8a/$so" >&2; exit 1; }
+done
 
 echo "APK: $APK ($(du -h "$APK" | cut -f1))"

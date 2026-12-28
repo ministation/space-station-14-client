@@ -7,8 +7,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationId>ru.ministation.client</ApplicationId>
-    <ApplicationVersion>81</ApplicationVersion>
-    <ApplicationDisplayVersion>1.1.0</ApplicationDisplayVersion>
+    <ApplicationVersion>82</ApplicationVersion>
+    <ApplicationDisplayVersion>1.2.0</ApplicationDisplayVersion>
 
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>NU1701;CA1416</NoWarn>
@@ -34,23 +34,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- TargetOS must be forced: otherwise the net10.0 engine projects compile the FREEDESKTOP branches. -->
-    <ProjectReference Include="../../vendor/RobustToolbox/Robust.Client/Robust.Client.csproj">
-      <ExcludeAssets>native</ExcludeAssets>
-      <AdditionalProperties>TargetOS=Android</AdditionalProperties>
-    </ProjectReference>
-    <ProjectReference Include="../../vendor/RobustToolbox/Robust.Shared/Robust.Shared.csproj">
-      <ExcludeAssets>native</ExcludeAssets>
-      <AdditionalProperties>TargetOS=Android</AdditionalProperties>
-    </ProjectReference>
-  </ItemGroup>
-
-  <ItemGroup>
     <PackageReference Include="ppy.SDL3-CS" Version="2026.629.0">
       <Aliases>ppysdl</Aliases>
-      <ExcludeAssets>native</ExcludeAssets>
-    </PackageReference>
-    <PackageReference Include="MonoGame.Library.OpenAL" Version="1.24.3.4">
       <ExcludeAssets>native</ExcludeAssets>
     </PackageReference>
     <PackageReference Include="SharpZstd.Interop" Version="1.5.2-beta2">
@@ -83,8 +68,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Engine-only boot resources (robust-299/Resources). Content resources come from the downloaded SS14.Client.zip. -->
-    <EmbeddedResource Include="engine-resources.zip" />
+    <!-- Engine resources (shaders, locales) come from the downloaded engine bundle, not the APK. -->
     <EmbeddedResource Include="logo-long.png" />
     <EmbeddedResource Include="icons/*.png" />
   </ItemGroup>

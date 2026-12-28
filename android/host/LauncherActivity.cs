@@ -82,6 +82,8 @@ public sealed class LauncherActivity : Activity
 
     private ServerInfo? _pendingServerInfo;
     private string? _pendingServerAddress;
+    private string? _engineDir;
+    private string? _engineVersion;
 
     private string? _expandedServerAddress;
     private readonly Dictionary<string, ServerInfo> _serverInfoCache = new(StringComparer.OrdinalIgnoreCase);
@@ -3603,6 +3605,33 @@ public sealed class LauncherActivity : Activity
                 return;
             }
 
+            // Движок теперь качается под версию сервера, как в ПК-лаунчере:
+            // без подходящего Android-бандла запуск дал бы рассинхрон пакетов.
+            var engineVersion = build.EngineVersion?.Trim();
+            if (string.IsNullOrEmpty(engineVersion))
+            {
+                global::Android.Util.Log.Error("SS14Launcher", "Server /info did not report build.engine_version");
+                CrashReporter.AppendLauncherLog("Engine", "Server /info did not report build.engine_version");
+                throw new EngineException("Server did not report an engine version. Update the launcher and try again.");
+            }
+
+            _overlayText.Text = $"Preparing engine {engineVersion}...";
+            var engineProgress = new Action<int, string>((percent, status) =>
+            {
+                RunOnUiThread(() =>
+                {
+                    if (IsFinishing || IsDestroyed)
+                        return;
+                    SetOverlayProgress(percent);
+                    _overlayText.Text = status;
+                });
+            });
+            var engineDir = await EngineStore.EnsureEngineAsync(engineVersion, engineProgress);
+            _engineDir = engineDir;
+            _engineVersion = engineVersion;
+            global::Android.Util.Log.Info("SS14Launcher", $"Engine ready: version={engineVersion}, dir={engineDir}");
+            CrashReporter.AppendLauncherLog("Engine", $"ready version={engineVersion} dir={engineDir}");
+
             var cacheDir = AppStorage.ContentCacheDir;
             Directory.CreateDirectory(cacheDir);
             ContentStore.AdoptLegacyDir(AppStorage.LegacyContentCacheDir, cacheDir);
@@ -3651,10 +3680,33 @@ public sealed class LauncherActivity : Activity
             Window?.ClearFlags(WindowManagerFlags.KeepScreenOn);
             _overlayBox.Visibility = ViewStates.Gone;
             global::Android.Util.Log.Error("SS14Launcher", $"StartConnectingAsync error: {ex}");
+            if (ex is EngineException)
+                CrashReporter.AppendLauncherLog("Engine", $"StartConnecting failed: {ex.Message}");
             RunOnUiThread(() =>
             {
-                Toast.MakeText(this, $"Connection error: {ex.Message}", ToastLength.Long)?.Show();
+                if (IsFinishing || IsDestroyed)
+                    return;
+                if (ex is EngineException)
+                    ShowEngineErrorDialog(ex.Message);
+                else
+                    Toast.MakeText(this, $"Connection error: {ex.Message}", ToastLength.Long)?.Show();
             });
+        }
+    }
+
+    private void ShowEngineErrorDialog(string message)
+    {
+        try
+        {
+            var builder = new AlertDialog.Builder(this);
+            builder.SetTitle("Engine error");
+            builder.SetMessage(message);
+            builder.SetPositiveButton("OK", (IDialogInterfaceOnClickListener?)null);
+            builder.Show();
+        }
+        catch
+        {
+            Toast.MakeText(this, message, ToastLength.Long)?.Show();
         }
     }
 
@@ -3711,10 +3763,25 @@ public sealed class LauncherActivity : Activity
         var parsedAddr = UriHelper.TryParseSs14Uri(ss14Address, out var pAddr) ? pAddr : new Uri("ss14://127.0.0.1:1212");
         var realConnectAddr = UriHelper.GetConnectAddress(serverInfo, parsedAddr);
 
-        global::Android.Util.Log.Info("SS14Launcher", $"Launching MainActivity: connect_addr={realConnectAddr}, ss14_addr={ss14Address}, content={targetContent}");
+        global::Android.Util.Log.Info("SS14Launcher", $"Launching MainActivity: connect_addr={realConnectAddr}, ss14_addr={ss14Address}, content={targetContent}, engine={_engineDir ?? "<resolved below>"}");
 
         intent.PutExtra("connect_addr", realConnectAddr);
         intent.PutExtra("ss14_addr", ss14Address);
+        var build = serverInfo?.Build;
+        var engineVersion = !string.IsNullOrEmpty(_engineVersion) ? _engineVersion : build?.EngineVersion?.Trim();
+        var engineDir = _engineDir;
+        if (string.IsNullOrEmpty(engineDir) && !string.IsNullOrEmpty(engineVersion) &&
+            EngineStore.TryGetInstalled(engineVersion, out var installedEngine))
+        {
+            engineDir = installedEngine;
+        }
+        if (!string.IsNullOrEmpty(engineDir))
+            intent.PutExtra("engine_dir", engineDir);
+        if (!string.IsNullOrEmpty(engineVersion))
+        {
+            intent.PutExtra("engine_version", engineVersion);
+            intent.PutExtra("cvar_build_engine_version", engineVersion);
+        }
 
         var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private);
         if (prefs != null)
@@ -3736,14 +3803,8 @@ public sealed class LauncherActivity : Activity
             Environment.SetEnvironmentVariable("ROBUST_AUTH_PUBKEY", serverInfo.Auth.PublicKey);
         }
 
-        var build = serverInfo?.Build;
         if (build != null)
         {
-            if (!string.IsNullOrEmpty(build.EngineVersion))
-            {
-                intent.PutExtra("engine_version", build.EngineVersion);
-                intent.PutExtra("cvar_build_engine_version", build.EngineVersion);
-            }
             if (!string.IsNullOrEmpty(build.ManifestHash)) intent.PutExtra("cvar_build_manifest_hash", build.ManifestHash);
             if (!string.IsNullOrEmpty(build.ForkId)) intent.PutExtra("cvar_build_fork_id", build.ForkId);
             if (!string.IsNullOrEmpty(build.Version)) intent.PutExtra("cvar_build_version", build.Version);

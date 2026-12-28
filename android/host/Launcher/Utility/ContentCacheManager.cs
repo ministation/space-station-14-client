@@ -19,8 +19,7 @@ public static class ContentCacheManager
 
     public static string GetEngineCacheDir()
     {
-        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localApp, "Space Station 14", "cache", "builds");
+        return AppStorage.EngineCacheDir;
     }
 
     public static long GetTotalCacheSizeBytes(Context context)
@@ -41,7 +40,7 @@ public static class ContentCacheManager
             var engineDir = GetEngineCacheDir();
             if (Directory.Exists(engineDir))
             {
-                total += Directory.EnumerateFiles(engineDir).Sum(f => new FileInfo(f).Length);
+                total += Directory.EnumerateFiles(engineDir, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
             }
         }
         catch { }
@@ -158,7 +157,7 @@ public static class ContentCacheManager
             var engineDir = GetEngineCacheDir();
             if (Directory.Exists(engineDir))
             {
-                foreach (var file in Directory.EnumerateFiles(engineDir))
+                foreach (var file in Directory.EnumerateFiles(engineDir, "*", SearchOption.AllDirectories))
                 {
                     try
                     {
@@ -168,6 +167,7 @@ public static class ContentCacheManager
                     }
                     catch { }
                 }
+                try { Directory.Delete(engineDir, true); } catch { }
             }
 
             storage.ClearServerBuildCache();

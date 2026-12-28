@@ -53,6 +53,48 @@ if [ "${1:-}" = "--github" ] || [ "${2:-}" = "--github" ]; then
     check "GitHub asset" "$LOCAL" "$(sha256sum "$TMPAPK" | cut -d' ' -f1)"
 fi
 
+# --- Движок: manifest.json и бандлы под версии движка сервера ---
+ENGINE_MANIFEST_URL="https://cdn.ministation.ru/android/engine/manifest.json"
+MANIFEST_JSON="$(curl -fsS --max-time 60 "$ENGINE_MANIFEST_URL" 2>/dev/null || true)"
+if [ -z "$MANIFEST_JSON" ]; then
+    echo "FAIL engine manifest: $ENGINE_MANIFEST_URL недоступен"
+    fail=1
+else
+    echo "ok   engine manifest"
+    ENGINE_ENTRIES="$(python3 - "$MANIFEST_JSON" <<'PY'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception as e:
+    print("BAD", e)
+    raise SystemExit(0)
+engines = data.get("engines") if isinstance(data, dict) else None
+if not isinstance(engines, dict) or not engines:
+    print("EMPTY")
+    raise SystemExit(0)
+for ver in sorted(engines, key=lambda s: [int(x) if x.isdigit() else x for x in s.replace("-", ".").split(".")]):
+    e = engines[ver] or {}
+    print(f"{ver}\t{e.get('sha256','')}\t{e.get('size','')}\t{e.get('url','')}")
+PY
+    )"
+    if [ -z "$ENGINE_ENTRIES" ] || echo "$ENGINE_ENTRIES" | grep -q "^BAD\|^EMPTY"; then
+        echo "FAIL engine manifest: пустой или некорректный JSON"
+        fail=1
+    else
+        while IFS=$'\t' read -r ver sha size url; do
+            [ -n "$ver" ] || continue
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$url" || true)"
+            check "CDN engine $ver HTTP" "200" "$code"
+            if [ -f "android/engine/dist/engine-$ver.zip" ]; then
+                LZIP="android/engine/dist/engine-$ver.zip"
+                check "engine manifest $ver sha256" "$(sha256sum "$LZIP" | cut -d' ' -f1)" "$sha"
+                check "engine manifest $ver size" "$(stat -c%s "$LZIP")" "$size"
+                check "CDN engine $ver sha256" "$(sha256sum "$LZIP" | cut -d' ' -f1)" "$(curl -fsS --max-time 180 "$url" | sha256sum | cut -d' ' -f1)"
+            fi
+        done <<<"$ENGINE_ENTRIES"
+    fi
+fi
+
 if [ "$PUBLISHED" = 0 ]; then
     python3 docs/tools/pad_sim.py > "$TMP/pad.txt" || { echo "FAIL раскладка панели"; tail -3 "$TMP/pad.txt"; fail=1; }
 fi

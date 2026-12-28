@@ -102,12 +102,6 @@ index 0000000..e1028c9
 +  namespace `engine-probe` в сгенерированном Android Resource Designer.
 +- MainActivity ссылается только на public-типы движка (`EntityManager`, `IClyde`): `GameController`
 +  internal.
-diff --git a/Lidgren.Network/Lidgren.Network b/Lidgren.Network/Lidgren.Network
---- a/Lidgren.Network/Lidgren.Network
-+++ b/Lidgren.Network/Lidgren.Network
-@@ -1 +1 @@
--Subproject commit 5c62ba0f57f5f4216b7287654dfb972a3fe7ea66
-+Subproject commit 5c62ba0f57f5f4216b7287654dfb972a3fe7ea66-dirty
 diff --git a/MSBuild/Robust.DefineConstants.targets b/MSBuild/Robust.DefineConstants.targets
 index f67e982..46cb749 100644
 --- a/MSBuild/Robust.DefineConstants.targets
@@ -2513,10 +2507,10 @@ index b640ebe..103f863 100644
      }
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
 new file mode 100644
-index 0000000..a1d53a7
+index 0000000..ce72263
 --- /dev/null
 +++ b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
-@@ -0,0 +1,989 @@
+@@ -0,0 +1,1004 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Numerics;
@@ -2681,7 +2675,22 @@ index 0000000..a1d53a7
 +
 +            var half = new Vector2(width * _mobileLightmapCell, height * _mobileLightmapCell) / 2f;
 +            var center = _mobileLightmapMin + half;
-+            _drawQuad(-half, half, Matrix3x2.CreateTranslation(center), shader);
++
++            // The CPU lightmap already contains the wall bleed, so the quad has to cover
++            // wall cells too. The lighting FOV pass wrote stencil 0 there and the Equal
++            // 0xFF test would drop them, leaving walls dark. The final ApplyFovToBuffer
++            // pass still hides cells that are actually behind walls.
++            var wasStencilling = IsStencilling;
++            IsStencilling = false;
++            try
++            {
++                _drawQuad(-half, half, Matrix3x2.CreateTranslation(center), shader);
++            }
++            finally
++            {
++                IsStencilling = wasStencilling;
++            }
++
 +            if (!_mobileLightmapLogged)
 +            {
 +                _mobileLightmapLogged = true;
