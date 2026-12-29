@@ -31,6 +31,9 @@ public sealed class HubClient
         "https://hub.spacestation14.com/",
     };
 
+    // Static mirror on our own CDN (91.214.69.111, same host players reach for game/content).
+    private const string MiniStationHubMirrorUrl = "https://cdn.ministation.ru/android/hub/servers.json";
+
     public async Task<List<ServerListEntry>> FetchAllServersAsync(IEnumerable<string>? hubUrls, CancellationToken ct = default)
     {
         var hubs = new List<string>();
@@ -43,8 +46,12 @@ public sealed class HubClient
                 hubs.Add(url);
         }
 
-        // Query hubs concurrently: a slow or blackholed IPv6/Cloudflare route must not delay the IPv4 hub.
-        var tasks = hubs.Select(h => FetchOneHubAsync(h, ct)).ToArray();
+        var endpoints = hubs.Select(h => h + "api/servers").ToList();
+        if (!endpoints.Contains(MiniStationHubMirrorUrl, StringComparer.OrdinalIgnoreCase))
+            endpoints.Add(MiniStationHubMirrorUrl);
+
+        // Query all sources concurrently: a slow or blocked route must not delay the others.
+        var tasks = endpoints.Select(e => FetchOneHubAsync(e, ct)).ToArray();
         var results = await Task.WhenAll(tasks);
 
         var result = new Dictionary<string, ServerListEntry>(StringComparer.OrdinalIgnoreCase);
@@ -65,14 +72,13 @@ public sealed class HubClient
         }
 
         if (result.Count == 0)
-            throw new HttpRequestException($"Could not load servers from any hub ({hubs.Count} tried): {lastError?.Message}", lastError);
+            throw new HttpRequestException($"Could not load servers from any source ({endpoints.Count} tried): {lastError?.Message}", lastError);
 
         return new List<ServerListEntry>(result.Values);
     }
 
-    private static async Task<(ServerListEntry[]? Entries, Exception? Error)> FetchOneHubAsync(string hubUrl, CancellationToken ct)
+    private static async Task<(ServerListEntry[]? Entries, Exception? Error)> FetchOneHubAsync(string endpoint, CancellationToken ct)
     {
-        var endpoint = hubUrl + "api/servers";
         try
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -80,12 +86,12 @@ public sealed class HubClient
 
             var entries = await Http.GetFromJsonAsync<ServerListEntry[]>(endpoint, JsonOptions, cts.Token);
             if (entries != null)
-                global::Android.Util.Log.Info("SS14Launcher", $"Fetched {entries.Length} server entries from {hubUrl}");
+                global::Android.Util.Log.Info("SS14Launcher", $"Fetched {entries.Length} server entries from {endpoint}");
             return (entries, null);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            global::Android.Util.Log.Warn("SS14Launcher", $"Failed to fetch servers from {hubUrl}: {ex.GetType().Name}: {ex.Message}");
+            global::Android.Util.Log.Warn("SS14Launcher", $"Failed to fetch servers from {endpoint}: {ex.GetType().Name}: {ex.Message}");
             return (null, ex);
         }
     }

@@ -28,7 +28,17 @@ scp "${SSH_OPTS[@]}" -P "$CDN_PORT" "$APK" "$CDN_USER@$CDN_HOST:$LATEST_DIR/spac
 LEGACY="ru.ministation.client-Signed.apk"
 ssh "${SSH_OPTS[@]}" -p "$CDN_PORT" "$CDN_USER@$CDN_HOST" "ln -sf space-station.apk $REMOTE_DIR/$LEGACY || cp -f $REMOTE_DIR/space-station.apk $REMOTE_DIR/$LEGACY; ln -sf space-station.apk $LATEST_DIR/$LEGACY || cp -f $LATEST_DIR/space-station.apk $LATEST_DIR/$LEGACY"
 
+# Small rate-limit-free version stamp for in-app Check for updates (read by Android 1.3.2+).
+LATEST_JSON="$(mktemp "${TMPDIR:-/tmp}/ss14-latest-version.XXXXXX.json")"
+trap 'rm -f "$LATEST_JSON"' EXIT
+APK_SHA="$(sha256sum "$APK" | cut -d' ' -f1)"
+APK_SIZE="$(stat -c%s "$APK")"
+printf '{"version":"%s","sha256":"%s","size":%s}\n' "$VERSION" "$APK_SHA" "$APK_SIZE" > "$LATEST_JSON"
+scp "${SSH_OPTS[@]}" -P "$CDN_PORT" "$LATEST_JSON" "$CDN_USER@$CDN_HOST:$LATEST_DIR/latest-version.json"
+ssh "${SSH_OPTS[@]}" -p "$CDN_PORT" "$CDN_USER@$CDN_HOST" "chmod 644 '$LATEST_DIR/latest-version.json'"
+
 curl -fsI "https://cdn.ministation.ru/android/$VERSION/space-station.apk"
 curl -fsI "https://cdn.ministation.ru/android/latest/space-station.apk"
 curl -fsI "https://cdn.ministation.ru/android/latest/$LEGACY"
+curl -fsS "https://cdn.ministation.ru/android/latest/latest-version.json"
 echo "OK: https://cdn.ministation.ru/android/$VERSION/space-station.apk"

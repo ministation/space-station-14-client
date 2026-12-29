@@ -1483,6 +1483,81 @@ public sealed class LauncherActivity : Activity
             "ТГ СТАНЦИЯ", 0, 0, null, null, ["lang:ru", "region:eu_e"], null, null)));
     }
 
+    private static string? ServerEndpointKey(string? address)
+    {
+        if (string.IsNullOrWhiteSpace(address) || !UriHelper.TryParseSs14Uri(address, out var uri))
+            return null;
+        var port = uri.Port > 0 ? uri.Port : (uri.Scheme == UriHelper.SchemeSs14s ? 443 : UriHelper.DefaultServerPort);
+        return uri.Host.ToLowerInvariant() + ":" + port;
+    }
+
+    private static bool SameServerEndpoint(string? a, string? b) =>
+        ServerEndpointKey(a) is { } key && key == ServerEndpointKey(b);
+
+    private static ServerListEntry? MatchServer(List<ServerListEntry> list, string address)
+    {
+        var exact = list.FirstOrDefault(s => SameServerEndpoint(s.Address, address));
+        if (exact != null)
+            return exact;
+        if (ServerEndpointKey(address) == null)
+            return null;
+        // Fallback by bare host in case a favorite was saved with a different port spelling.
+        var host = UriHelper.TryParseSs14Uri(address, out var ua) ? ua.Host.ToLowerInvariant() : null;
+        return host != null ? list.FirstOrDefault(s =>
+            UriHelper.TryParseSs14Uri(s.Address, out var ub) && ub.Host.Equals(host, StringComparison.OrdinalIgnoreCase)) : null;
+    }
+
+    private bool _loadingFavStatuses;
+
+    private async Task LoadMissingFavoriteStatusesAsync()
+    {
+        if (_loadingFavStatuses)
+            return;
+        var missing = _storage.Data.Favorites
+            .Where(f => MatchServer(_servers, f)?.StatusData == null)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (missing.Count == 0)
+            return;
+
+        _loadingFavStatuses = true;
+        try
+        {
+            var results = await Task.WhenAll(missing.Select(async fav =>
+            {
+                try { return (Address: fav, Status: await _hubClient.FetchServerStatusAsync(fav)); }
+                catch { return (Address: fav, Status: (ServerStatus?)null); }
+            }));
+            RunOnUiThread(() =>
+            {
+                if (IsDestroyed)
+                    return;
+                var next = _servers.ToList();
+                var changed = false;
+                foreach (var (addr, st) in results)
+                {
+                    if (st == null)
+                        continue;
+                    var before = next.Count;
+                    next.RemoveAll(s => SameServerEndpoint(s.Address, addr));
+                    if (next.Count != before)
+                        changed = true;
+                    next.Add(new ServerListEntry(addr, st));
+                    changed = true;
+                }
+                if (changed)
+                {
+                    _servers = next;
+                    RenderServerList();
+                }
+            });
+        }
+        finally
+        {
+            _loadingFavStatuses = false;
+        }
+    }
+
     private async Task RefreshHubServersAsync()
     {
         if (_refreshingHub)
@@ -1490,6 +1565,7 @@ public sealed class LauncherActivity : Activity
         _refreshingHub = true;
         _hubLoadFailed = false;
         RenderServerList();
+        _ = LoadMissingFavoriteStatusesAsync();
 
         List<ServerListEntry>? list = null;
         try
@@ -1549,12 +1625,11 @@ public sealed class LauncherActivity : Activity
         IEnumerable<ServerListEntry> items = _servers;
         if (_activeTab == Tab.Home)
         {
-            var favorites = _servers.Where(s => _storage.IsFavorite(s.Address)).ToList();
-            var known = new HashSet<string>(_servers.Select(s => s.Address), StringComparer.OrdinalIgnoreCase);
+            var favorites = new List<ServerListEntry>();
             foreach (var favorite in _storage.Data.Favorites)
             {
-                if (!known.Contains(favorite))
-                    favorites.Add(new ServerListEntry(favorite, null));
+                var match = MatchServer(_servers, favorite);
+                favorites.Add(match ?? new ServerListEntry(favorite, null));
             }
             var mini = _servers.FirstOrDefault(s => IsMiniStationServer(s.Address));
             if (mini != null && !favorites.Any(f => IsMiniStationServer(f.Address)))
@@ -3600,9 +3675,40 @@ public sealed class LauncherActivity : Activity
     {
         try
         {
-            using var http = new HttpClient();
+            using var http = new HttpClient(new SocketsHttpHandler(), disposeHandler: true);
             http.Timeout = TimeSpan.FromSeconds(10);
             http.DefaultRequestHeaders.UserAgent.ParseAdd("SS14-Android-Launcher");
+
+            // Prefer our CDN version stamp: api.github.com is rate-limited to 60/h per shared mobile IP.
+            GitHubReleaseInfo? cdnRelease = null;
+            try
+            {
+                var stampJson = await http.GetStringAsync("https://cdn.ministation.ru/android/latest/latest-version.json");
+                using var doc = JsonDocument.Parse(stampJson);
+                if (doc.RootElement.TryGetProperty("version", out var vEl) &&
+                    vEl.ValueKind == JsonValueKind.String &&
+                    Version.TryParse(vEl.GetString(), out var parsedVer))
+                {
+                    cdnRelease = new GitHubReleaseInfo { TagName = "android-v" + parsedVer.ToString() };
+                }
+            }
+            catch (Exception ex)
+            {
+                global::Android.Util.Log.Warn("SS14Launcher", $"CDN update check failed, trying GitHub: {ex.Message}");
+            }
+
+            if (cdnRelease != null)
+            {
+                var currentCdnVer = GetCurrentAppVersion();
+                RunOnUiThread(() =>
+                {
+                    if (IsNewerVersion(cdnRelease.TagName, currentCdnVer))
+                        ShowUpdateDialog(cdnRelease, currentCdnVer);
+                    else if (userInitiated)
+                        Toast.MakeText(this, $"You are on the latest version ({currentCdnVer})", ToastLength.Short)?.Show();
+                });
+                return;
+            }
 
             var json = await http.GetStringAsync("https://api.github.com/repos/ministation/space-station-14-client/releases?per_page=20");
             var releases = JsonSerializer.Deserialize<List<GitHubReleaseInfo>>(json) ?? new List<GitHubReleaseInfo>();

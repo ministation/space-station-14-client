@@ -203,6 +203,38 @@ android-v0.7.1 и на CDN в путях latest и 0.7.1. В README добавл
 панель, при этом физический размер кнопок не меняется. Именно это сделано в собранном, но не выпущенном
 кандидате 0.7.2.
 
+### 1.3.2: зеркало списка серверов на CDN, названия в избранном, обновления без GitHub API
+
+Выпущено 29 декабря 2026: тег android-v1.3.2, CDN пути android/latest и android/1.3.2 как space-station.apk,
+versionName 1.3.2, versionCode 85, arm64-v8a, подпись прежняя (v1/v2/v3, сертификат c5c81ad3...).
+sha256 APK: a68907a61c2baf40ea4bde567d7c6b966f7c2fbb8f3dc1ae90c7b5e8566cea7a, размер 35 196 397 байт.
+Патчи и бандлы движка не менялись.
+
+- Зеркало списка серверов на своём CDN. На части сетей РФ или при включённом Private DNS/VPN домены
+  hub.spacestation14.com и hub.fallback.spacestation14.com могут недоступны даже при живом нашем CDN.
+  На CDN-хосте (91.214.69.111) добавлен скрипт /usr/local/sbin/ss14-android-hub-mirror.sh и задача
+  /etc/cron.d/ss14-android-hub-mirror: каждую минуту он качает /api/servers из hub.fallback.spacestation14.com
+  (или официального хаба) и атомарно через mv обновляет /var/www/android/hub/servers.json. Сервисы и игра
+  не перезапускаются. Публичный адрес: https://cdn.ministation.ru/android/hub/servers.json (Content-Type:
+  application/json). Проверено на CDN: файл обновляется cron каждую минуту. Клиент запрашивает это зеркало
+  параллельно с двумя хабами и объединяет ответы.
+- Почему в избранном был IP вместо названия. В RenderServerList вкладка Home искала сервер в _servers по
+  точному совпадению строки адреса; при пустом хабе или разнице записи (ss14 против ss14s, слэш на конце)
+  создавалась строка с StatusData = null, и в качестве названия выводился сам адрес. Теперь есть MatchServer
+  по хосту и порту, а LoadMissingFavoriteStatusesAsync запрашивает /status напрямую у серверов из избранного,
+  которых нет в _servers или у которых пустой StatusData, и обновляет список на UI-потоке без гонок.
+  Проверено на эмуляторе Android 13 с тремя сложными записями в favorites: старый адрес со слэшем
+  ss14://ss14.ministation.ru:1214/, голый IP 148.113.213.150:1214 (сервера нет в хабе) и адрес со слэшем
+  ss14://play.funkystation.org:1214/. На скриншоте Home все строки показывают реальные названия, онлайн
+  и время раунда, ни одного IP и без дублей.
+- Проверка обновлений без лимитов GitHub. Раньше CheckForUpdatesAsync ходил в api.github.com (60 запросов
+  в час на внешний IP, на мобильных операторах с общим CGNAT IP лимит часто исчерпан, и клиент не предлагал
+  новые версии). Теперь сначала читается https://cdn.ministation.ru/android/latest/latest-version.json
+  через SocketsHttpHandler; поле version превращается в тег android-v<version>, а ссылка скачивания
+  строится на https://cdn.ministation.ru/android/<version>/space-station.apk. GitHub API оставлен запасным.
+  Файл latest-version.json генерирует и заливает android/scripts/upload-cdn.sh. На эмуляторе нажатие
+  Check for updates вывело тост "You are on the latest version (v1.3.2)" по данным CDN.
+
 ### 1.3.1: исправление загрузки хаба, скачивания контента и сервер «ТГ СТАНЦИЯ» в списке
 
 Выпущено 29 декабря 2026: тег android-v1.3.1, CDN пути android/latest и android/1.3.1 как space-station.apk.
