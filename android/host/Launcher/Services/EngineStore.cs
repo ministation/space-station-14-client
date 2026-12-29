@@ -49,7 +49,7 @@ public static class EngineStore
     private const string UserAgent = "SS14.Launcher/61";
     private static readonly string[] RequiredFiles = { "Robust.Shared.dll", "Robust.Client.dll", "resources.zip" };
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private static readonly HttpClient Http = new(new SocketsHttpHandler(), disposeHandler: true) { Timeout = TimeSpan.FromMinutes(10) };
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
     public static string GetEngineDir(string version) => Path.Combine(AppStorage.EngineCacheDir, version);
@@ -144,6 +144,12 @@ public static class EngineStore
 
             if (!manifest.TryGet(version, out var entry))
             {
+                if (TryGetInstalled(version, out var localDir))
+                {
+                    Log($"Engine {version} missing from manifest; using installed copy {localDir}");
+                    progress?.Invoke(100, $"Engine {version} ready");
+                    return localDir;
+                }
                 var available = string.Join(", ", manifest.Engines.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase));
                 LogError($"Engine {version} is not in the manifest. Available: [{available}]");
                 throw new EngineUnavailableException(version);
@@ -151,6 +157,12 @@ public static class EngineStore
 
             if (!TryValidateEntry(entry, out var entryError))
             {
+                if (TryGetInstalled(version, out var localDir))
+                {
+                    LogError($"Manifest entry for engine {version} is invalid ({entryError}); using installed copy {localDir}");
+                    progress?.Invoke(100, $"Engine {version} ready");
+                    return localDir;
+                }
                 LogError($"Manifest entry for engine {version} is invalid: {entryError}");
                 throw new EngineException($"Engine {version} has an invalid manifest entry. Update the launcher and try again.");
             }
@@ -164,9 +176,23 @@ public static class EngineStore
             }
 
             Log($"Engine {version} is not installed or bundle changed; installing manifest SHA-256 {entry.Sha256}");
-            var engineDir = await InstallAsync(entry, progress, cancel).ConfigureAwait(false);
-            progress?.Invoke(100, $"Engine {version} ready");
-            return engineDir;
+            try
+            {
+                var engineDir = await InstallAsync(entry, progress, cancel).ConfigureAwait(false);
+                progress?.Invoke(100, $"Engine {version} ready");
+                return engineDir;
+            }
+            catch (Exception ex) when (!cancel.IsCancellationRequested)
+            {
+                // A failed update must never block launching an engine that is already installed and complete.
+                if (TryGetInstalled(version, out var fallbackDir))
+                {
+                    LogError($"Engine {version} update failed ({ex.Message}); using installed copy {fallbackDir}");
+                    progress?.Invoke(100, $"Engine {version} ready");
+                    return fallbackDir;
+                }
+                throw;
+            }
         }
         finally
         {
@@ -183,8 +209,9 @@ public static class EngineStore
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, ManifestUrl);
             req.Headers.UserAgent.ParseAdd(UserAgent);
+            req.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            cts.CancelAfter(TimeSpan.FromSeconds(30));
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
             using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             var json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
@@ -290,22 +317,28 @@ public static class EngineStore
             using (var req = new HttpRequestMessage(HttpMethod.Get, entry.Url))
             {
                 req.Headers.UserAgent.ParseAdd(UserAgent);
-                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false);
+                using var stallCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                stallCts.CancelAfter(TimeSpan.FromSeconds(20));
+                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stallCts.Token).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
 
                 var total = resp.Content.Headers.ContentLength ?? entry.Size;
                 if (total <= 0)
                     total = entry.Size;
 
-                await using var input = await resp.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false);
+                await using var input = await resp.Content.ReadAsStreamAsync(stallCts.Token).ConfigureAwait(false);
                 await using var output = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true);
                 var buffer = ArrayPool<byte>.Shared.Rent(131072);
                 try
                 {
                     var reportWatch = System.Diagnostics.Stopwatch.StartNew();
                     int read;
-                    while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancel).ConfigureAwait(false)) > 0)
+                    while (true)
                     {
+                        stallCts.CancelAfter(TimeSpan.FromSeconds(20));
+                        read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), stallCts.Token).ConfigureAwait(false);
+                        if (read <= 0)
+                            break;
                         await output.WriteAsync(buffer.AsMemory(0, read), cancel).ConfigureAwait(false);
                         downloaded += read;
                         if (reportWatch.ElapsedMilliseconds < 200)

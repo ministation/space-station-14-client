@@ -571,10 +571,42 @@ public sealed class LauncherActivity : Activity
         _bottomBar.AddView(version, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.MatchParent));
     }
 
+    private int _overlayAnimGen;
+
     private void SetOverlayProgress(int percent)
     {
-        if (_overlayFill == null)
+        var fill = _overlayFill;
+        if (fill == null)
             return;
+
+        var gen = ++_overlayAnimGen;
+        if (percent < 0)
+        {
+            // Indeterminate sweep on the custom bar (percent=-1 used to collapse width to 0, an empty track).
+            void Tick()
+            {
+                if (gen != _overlayAnimGen || IsDestroyed || _overlayFill == null)
+                    return;
+                var width = _overlayBar?.Width ?? 0;
+                if (width <= 0)
+                {
+                    fill.PostDelayed(Tick, 32);
+                    return;
+                }
+                var seg = Math.Max(12, (int)(width * 0.28f));
+                var lp = fill.LayoutParameters;
+                if (lp != null && lp.Width != seg)
+                {
+                    lp.Width = seg;
+                    fill.LayoutParameters = lp;
+                }
+                var t = (global::Android.OS.SystemClock.ElapsedRealtime() % 1400L) / 1400.0;
+                fill.TranslationX = (float)((width + seg) * t - seg);
+                fill.PostDelayed(Tick, 32);
+            }
+            fill.Post(Tick);
+            return;
+        }
 
         void Apply()
         {
@@ -582,12 +614,13 @@ public sealed class LauncherActivity : Activity
             if (width <= 0)
                 return;
 
-            var lp = _overlayFill.LayoutParameters;
+            var lp = fill.LayoutParameters;
             if (lp == null)
                 return;
 
-            lp.Width = percent < 0 ? 0 : Math.Max(0, (int)(width * (percent / 100.0)));
-            _overlayFill.LayoutParameters = lp;
+            lp.Width = Math.Max(0, (int)(width * (Math.Clamp(percent, 0, 100) / 100.0)));
+            fill.LayoutParameters = lp;
+            fill.TranslationX = 0f;
         }
 
         if (_overlayBar?.Width > 0)
@@ -1435,34 +1468,56 @@ public sealed class LauncherActivity : Activity
         return view;
     }
 
+    private const string MiniStationAddress = "ss14s://ss14.ministation.ru";
+
+    private static bool IsMiniStationServer(string? address) =>
+        !string.IsNullOrWhiteSpace(address) &&
+        UriHelper.TryParseSs14Uri(address, out var uri) &&
+        uri.Host.Equals("ss14.ministation.ru", StringComparison.OrdinalIgnoreCase);
+
+    private static void PinMiniStation(List<ServerListEntry> list, ServerStatus? status)
+    {
+        var existing = list.FirstOrDefault(s => IsMiniStationServer(s.Address));
+        list.RemoveAll(s => IsMiniStationServer(s.Address));
+        list.Insert(0, new ServerListEntry(MiniStationAddress, status ?? existing?.StatusData ?? new ServerStatus(
+            "ТГ СТАНЦИЯ", 0, 0, null, null, ["lang:ru", "region:eu_e"], null, null)));
+    }
+
     private async Task RefreshHubServersAsync()
     {
         if (_refreshingHub)
             return;
         _refreshingHub = true;
         _hubLoadFailed = false;
-        if (_servers.Count == 0)
-            RenderServerList();
+        RenderServerList();
+
+        List<ServerListEntry>? list = null;
         try
         {
-            var list = await _hubClient.FetchAllServersAsync(_storage.Data.HubUrls);
-            RunOnUiThread(() =>
-            {
-                _servers = list;
-                RenderServerList();
-            });
+            list = await _hubClient.FetchAllServersAsync(_storage.Data.HubUrls.Concat(HubUrlsWithFallback()));
         }
         catch (Exception ex)
         {
             _hubLoadFailed = true;
-            RunOnUiThread(() => Toast.MakeText(this, "Failed to load servers: " + ex.Message, ToastLength.Short)?.Show());
+            CrashReporter.AppendLauncherLog("Hub", "Failed to load servers: " + ex);
+            global::Android.Util.Log.Warn("SS14Launcher", "Hub load failed: " + ex.Message);
         }
-        finally
+
+        var miniStatus = await _hubClient.FetchServerStatusAsync(MiniStationAddress);
+        var merged = list ?? new List<ServerListEntry>();
+        PinMiniStation(merged, miniStatus);
+        var hubFailed = list == null;
+
+        RunOnUiThread(() =>
         {
             _refreshingHub = false;
-            if (_servers.Count == 0 && !IsDestroyed)
-                RunOnUiThread(RenderServerList);
-        }
+            if (IsDestroyed)
+                return;
+            _servers = merged;
+            RenderServerList();
+            if (hubFailed)
+                Toast.MakeText(this, "Hub unavailable, showing server directly", ToastLength.Long)?.Show();
+        });
     }
     private void ShowKeyboard(View view)
     {
@@ -1501,6 +1556,9 @@ public sealed class LauncherActivity : Activity
                 if (!known.Contains(favorite))
                     favorites.Add(new ServerListEntry(favorite, null));
             }
+            var mini = _servers.FirstOrDefault(s => IsMiniStationServer(s.Address));
+            if (mini != null && !favorites.Any(f => IsMiniStationServer(f.Address)))
+                favorites.Insert(0, mini);
             items = favorites;
         }
 
@@ -1556,7 +1614,10 @@ public sealed class LauncherActivity : Activity
             }
         }
 
-        var sorted = items.OrderByDescending(s => s.StatusData?.Players ?? 0).ToList();
+        var sorted = items
+            .OrderByDescending(s => IsMiniStationServer(s.Address) ? 1 : 0)
+            .ThenByDescending(s => s.StatusData?.Players ?? 0)
+            .ToList();
         if (_filterBtn != null && _activeTab == Tab.Servers)
             _filterBtn.Text = $"Filters ({sorted.Count} / {_servers.Count})";
 

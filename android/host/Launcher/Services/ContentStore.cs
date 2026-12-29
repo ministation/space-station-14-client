@@ -39,7 +39,8 @@ public static class ContentStore
     private const string ManifestFileName = ".manifest";
     private const int ChunkSize = 512;
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
+    // SocketsHttpHandler avoids Java HttpURLConnection stalling mid-stream on chunked POST /download.
+    private static readonly HttpClient Http = new(new SocketsHttpHandler(), disposeHandler: true) { Timeout = TimeSpan.FromMinutes(10) };
 
     private const string BuildKeyFileName = ".build";
 
@@ -313,21 +314,23 @@ public static class ContentStore
         {
             try
             {
+                using var mcts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                mcts.CancelAfter(TimeSpan.FromSeconds(20));
                 using var req = new HttpRequestMessage(HttpMethod.Get, manifestUrl);
                 req.Headers.UserAgent.ParseAdd("SS14.Launcher/61");
-                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancel);
+                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, mcts.Token);
                 resp.EnsureSuccessStatusCode();
 
-                using var stream = await resp.Content.ReadAsStreamAsync(cancel);
+                using var stream = await resp.Content.ReadAsStreamAsync(mcts.Token);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
-                var header = await reader.ReadLineAsync(cancel);
+                var header = await reader.ReadLineAsync(mcts.Token);
                 if (header != "Robust Content Manifest 1")
                     throw new InvalidOperationException($"Invalid manifest header: {header}");
 
                 var entries = new List<(string, string)>();
                 string? line;
-                while ((line = await reader.ReadLineAsync(cancel)) != null)
+                while ((line = await reader.ReadLineAsync(mcts.Token)) != null)
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     var sep = line.IndexOf(' ');
@@ -341,7 +344,7 @@ public static class ContentStore
 
                 return entries;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancel.IsCancellationRequested)
             {
                 lastError = ex;
                 global::Android.Util.Log.Warn("SS14Store", $"Manifest fetch failed from {manifestUrl}: {ex.Message}");
@@ -440,144 +443,154 @@ public static class ContentStore
         var written = 0;
         // Каждое обновление прогресса уходит в UI-поток и уведомление: на 18k файлов это 18k перерисовок.
         var progressThrottle = new ProgressThrottle(100);
+        var speedWatch = System.Diagnostics.Stopwatch.StartNew();
+        long bytesDone = 0;
 
         for (var start = 0; start < total; start += ChunkSize)
         {
             cancel.ThrowIfCancellationRequested();
             var chunk = changed.GetRange(start, Math.Min(ChunkSize, total - start));
-            var body = new byte[chunk.Count * 4];
-            for (var i = 0; i < chunk.Count; i++)
-                BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(i * 4, 4), chunk[i]);
-
-            HttpResponseMessage? resp = null;
-            Stream? rawStream = null;
+            // Already saved files are never requested again on retries or mirror failover.
+            var pending = new HashSet<int>(chunk);
             Exception? lastError = null;
-            foreach (var url in downloadUrls)
+
+            for (var attempt = 0; attempt < 4 && pending.Count > 0; attempt++)
             {
-                try
+                for (var u = 0; u < downloadUrls.Count && pending.Count > 0; u++)
                 {
-                    var req = new HttpRequestMessage(HttpMethod.Post, url);
-                    req.Headers.Add("X-Robust-Download-Protocol", "1");
-                    req.Headers.UserAgent.ParseAdd("SS14.Launcher/61");
-                    req.Headers.TryAddWithoutValidation("Accept-Encoding", "zstd");
-                    req.Content = new ByteArrayContent(body);
-                    req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                    var url = downloadUrls[(attempt + u) % downloadUrls.Count];
+                    var indices = pending.ToList();
+                    var body = new byte[indices.Count * 4];
+                    for (var i = 0; i < indices.Count; i++)
+                        BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(i * 4, 4), indices[i]);
 
-                    var candidate = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancel);
-                    candidate.EnsureSuccessStatusCode();
-                    rawStream = await candidate.Content.ReadAsStreamAsync(cancel);
-                    resp = candidate;
-                    break;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    lastError = ex;
-                    global::Android.Util.Log.Warn("SS14Store", $"Content download failed from {url}: {ex.Message}");
-                }
-            }
-
-            if (resp == null || rawStream == null)
-                throw new IOException("All content CDNs failed: " + lastError?.Message, lastError);
-
-            Stream stream = resp.Content.Headers.ContentEncoding.Any(e => e.Equals("zstd", StringComparison.OrdinalIgnoreCase))
-                ? new ZStdDecompressStream(rawStream)
-                : rawStream;
-
-            await using (stream)
-            {
-                using var buffered = new BufferedStream(stream, 1048576);
-                var streamHeader = new byte[4];
-                await buffered.ReadExactlyAsync(streamHeader, cancel);
-                var flags = BinaryPrimitives.ReadInt32LittleEndian(streamHeader);                var preCompressed = (flags & 1) != 0;
-
-                var headerBuf = new byte[preCompressed ? 8 : 4];
-                byte[] compressed = new byte[65536];
-                byte[] payload = new byte[65536];
-
-                var lastParentDir = string.Empty;
-                var speedWatch = System.Diagnostics.Stopwatch.StartNew();
-                long bytesDone = 0;
-                foreach (var index in chunk)
-                {
-                    var entry = entries[index];
-                    await buffered.ReadExactlyAsync(headerBuf, cancel);
-                    var uncompressedLength = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(0, 4));
-                    if (uncompressedLength < 0)
-                        throw new InvalidOperationException($"Corrupt content stream for {entry.Path}");
-
-                    ReadOnlyMemory<byte> data;
-                    if (preCompressed)
+                    try
                     {
-                        var compressedLength = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(4, 4));
-                        if (compressedLength > 0)
+                        using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                        req.Headers.Add("X-Robust-Download-Protocol", "1");
+                        req.Headers.UserAgent.ParseAdd("SS14.Launcher/61");
+                        req.Headers.TryAddWithoutValidation("Accept-Encoding", "zstd");
+                        req.Content = new ByteArrayContent(body);
+                        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+                        using var stallCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                        stallCts.CancelAfter(TimeSpan.FromSeconds(25));
+                        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, stallCts.Token);
+                        resp.EnsureSuccessStatusCode();
+
+                        var rawStream = await resp.Content.ReadAsStreamAsync(stallCts.Token);
+                        Stream stream = resp.Content.Headers.ContentEncoding.Any(e => e.Equals("zstd", StringComparison.OrdinalIgnoreCase))
+                            ? new ZStdDecompressStream(rawStream)
+                            : rawStream;
+
+                        await using (stream)
                         {
-                            EnsureBuffer(ref compressed, compressedLength);
-                            await buffered.ReadExactlyAsync(compressed.AsMemory(0, compressedLength), cancel);
-                            EnsureBuffer(ref payload, uncompressedLength);
-                            unsafe
+                            using var buffered = new BufferedStream(stream, 1048576);
+                            var streamHeader = new byte[4];
+                            await buffered.ReadExactlyAsync(streamHeader, stallCts.Token);
+                            var flags = BinaryPrimitives.ReadInt32LittleEndian(streamHeader);
+                            var preCompressed = (flags & 1) != 0;
+
+                            var headerBuf = new byte[preCompressed ? 8 : 4];
+                            byte[] compressed = new byte[65536];
+                            byte[] payload = new byte[65536];
+
+                            var lastParentDir = string.Empty;
+                            foreach (var index in indices)
                             {
-                                fixed (byte* dst = payload)
-                                fixed (byte* src = compressed)
+                                var entry = entries[index];
+                                stallCts.CancelAfter(TimeSpan.FromSeconds(20));
+                                await buffered.ReadExactlyAsync(headerBuf, stallCts.Token);
+                                var uncompressedLength = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(0, 4));
+                                if (uncompressedLength < 0)
+                                    throw new InvalidOperationException($"Corrupt content stream for {entry.Path}");
+
+                                ReadOnlyMemory<byte> data;
+                                if (preCompressed)
                                 {
-                                    var ret = Zstd.ZSTD_decompress(dst, (nuint)uncompressedLength, src, (nuint)compressedLength);
-                                    if (Zstd.ZSTD_isError(ret) != 0)
+                                    var compressedLength = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(4, 4));
+                                    if (compressedLength > 0)
                                     {
-                                        var err = Marshal.PtrToStringUTF8((IntPtr)Zstd.ZSTD_getErrorName(ret));
-                                        throw new InvalidOperationException($"Zstd decompress error for {entry.Path}: {err}");
+                                        EnsureBuffer(ref compressed, compressedLength);
+                                        await buffered.ReadExactlyAsync(compressed.AsMemory(0, compressedLength), stallCts.Token);
+                                        EnsureBuffer(ref payload, uncompressedLength);
+                                        unsafe
+                                        {
+                                            fixed (byte* dst = payload)
+                                            fixed (byte* src = compressed)
+                                            {
+                                                var ret = Zstd.ZSTD_decompress(dst, (nuint)uncompressedLength, src, (nuint)compressedLength);
+                                                if (Zstd.ZSTD_isError(ret) != 0)
+                                                {
+                                                    var err = Marshal.PtrToStringUTF8((IntPtr)Zstd.ZSTD_getErrorName(ret));
+                                                    throw new InvalidOperationException($"Zstd decompress error for {entry.Path}: {err}");
+                                                }
+                                            }
+                                        }
+
+                                        data = payload.AsMemory(0, uncompressedLength);
+                                    }
+                                    else
+                                    {
+                                        EnsureBuffer(ref payload, uncompressedLength);
+                                        await buffered.ReadExactlyAsync(payload.AsMemory(0, uncompressedLength), stallCts.Token);
+                                        data = payload.AsMemory(0, uncompressedLength);
                                     }
                                 }
+                                else
+                                {
+                                    EnsureBuffer(ref payload, uncompressedLength);
+                                    stallCts.CancelAfter(TimeSpan.FromSeconds(20));
+                                    await buffered.ReadExactlyAsync(payload.AsMemory(0, uncompressedLength), stallCts.Token);
+                                    data = payload.AsMemory(0, uncompressedLength);
+                                }
+
+                                var actualHash = Hash(data.Span);
+                                if (!string.Equals(actualHash, entry.Hash, StringComparison.OrdinalIgnoreCase))
+                                    throw new InvalidDataException($"Hash mismatch for {entry.Path}");
+
+                                var full = System.IO.Path.Combine(dir, entry.Path);
+                                var parentDir = System.IO.Path.GetDirectoryName(full)!;
+                                if (!string.Equals(parentDir, lastParentDir, StringComparison.Ordinal))
+                                {
+                                    Directory.CreateDirectory(parentDir);
+                                    lastParentDir = parentDir;
+                                }
+
+                                ContentSyncCore.WriteFile(full, data.Span);
+
+                                // Count only the first successful write of a file: re-read partial data on retries must not skew progress.
+                                if (pending.Remove(index))
+                                {
+                                    bytesDone += data.Length;
+                                    fileSaved?.Invoke(index);
+                                    written++;
+                                }
+
+                                if (progress == null || !progressThrottle.ShouldReport(written == total))
+                                    continue;
+
+                                // Manifest has no file sizes: show exact MB downloaded and keep the bar indeterminate
+                                // instead of a file-count % that sits at 0% on the first big assemblies.
+                                var elapsedSec = speedWatch.Elapsed.TotalSeconds;
+                                var speed = elapsedSec > 0.2 ? bytesDone / 1048576.0 / elapsedSec : 0;
+                                var mbDone = bytesDone / 1048576.0;
+                                progress(0, 0, $"Downloading content: {mbDone:F0} MB ({speed:F1} MB/s)\n({written}/{total} files)");
                             }
-
-                            data = payload.AsMemory(0, uncompressedLength);
                         }
-                        else
-                        {
-                            EnsureBuffer(ref payload, uncompressedLength);
-                            await buffered.ReadExactlyAsync(payload.AsMemory(0, uncompressedLength), cancel);
-                            data = payload.AsMemory(0, uncompressedLength);
-                        }
+
+                        break;
                     }
-                    else
+                    catch (Exception ex) when (!cancel.IsCancellationRequested)
                     {
-                        EnsureBuffer(ref payload, uncompressedLength);
-                        await buffered.ReadExactlyAsync(payload.AsMemory(0, uncompressedLength), cancel);
-                        data = payload.AsMemory(0, uncompressedLength);
+                        lastError = ex;
+                        global::Android.Util.Log.Warn("SS14Store", $"Content chunk download failed from {url} ({pending.Count} files left): {ex.Message}");
                     }
-
-                    var actualHash = Hash(data.Span);
-                    var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    if (!string.Equals(actualHash, entry.Hash, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException($"Hash mismatch for {entry.Path}");
-
-                    var full = System.IO.Path.Combine(dir, entry.Path);
-                    var parentDir = System.IO.Path.GetDirectoryName(full)!;
-                    if (!string.Equals(parentDir, lastParentDir, StringComparison.Ordinal))
-                    {
-                        Directory.CreateDirectory(parentDir);
-                        lastParentDir = parentDir;
-                    }
-
-                    // Пишем сразу в конечный файл: частичный файл не попадёт в манифест и будет
-                    // перекачан, а лишний rename на каждые из десятков тысяч файлов стоит дорого.
-                    ContentSyncCore.WriteFile(full, data.Span);
-                    var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-
-                    bytesDone += data.Length;
-
-                    fileSaved?.Invoke(index);
-
-                    written++;
-                    if (progress == null || !progressThrottle.ShouldReport(written == total))
-                        continue;
-
-                    var elapsedSec = speedWatch.Elapsed.TotalSeconds;
-                    var speed = elapsedSec > 0.2 ? bytesDone / 1048576.0 / elapsedSec : 0;
-                    var pct = written * 100L / total;
-                    progress(written, total, $"Downloading content: {pct}%\n({written}/{total} files, {speed:F1} MB/s)");
                 }
             }
 
-            resp.Dispose();
+            if (pending.Count > 0)
+                throw new IOException($"Content download failed ({pending.Count} files missing in chunk): {lastError?.Message}", lastError);
         }
     }
 
