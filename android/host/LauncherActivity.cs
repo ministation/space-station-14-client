@@ -447,7 +447,7 @@ public sealed class LauncherActivity : Activity
         _bottomBar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         _bottomBar.SetPadding(Dp(6), 0, Dp(6), 0);
         _bottomBar.SetGravity(GravityFlags.CenterVertical);
-        root.AddView(_bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(46)));
+        root.AddView(_bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(48)));
 
         var edge = new View(this);
         edge.SetBackgroundColor(LauncherTheme.StripeEdge);
@@ -460,7 +460,7 @@ public sealed class LauncherActivity : Activity
             var bottom = insets.SystemWindowInsetBottom;
             var left = insets.SystemWindowInsetLeft;
             var right = insets.SystemWindowInsetRight;
-            var cutout = insets.DisplayCutout;
+            var cutout = OperatingSystem.IsAndroidVersionAtLeast(28) ? insets.DisplayCutout : null;
             if (cutout != null)
             {
                 top = Math.Max(top, cutout.SafeInsetTop);
@@ -548,9 +548,20 @@ public sealed class LauncherActivity : Activity
 
     private void AddLoginChrome()
     {
-        var logs = CreateAngleButton("Logs", 32, 96, 12f);
+        var logs = CreateAngleButton("Logs", 48, 96);
         logs.Click += (_, _) => ShowCrashReporterDialog();
-        _bottomBar.AddView(logs, new LinearLayout.LayoutParams(Dp(96), Dp(32)) { LeftMargin = Dp(4) });
+        _bottomBar.AddView(logs);
+        var options = CreateAngleButton("Options", 48, 110);
+        options.Click += (_, _) =>
+        {
+            HideKeyboard(CurrentFocus);
+            var dialog = new AlertDialog.Builder(this);
+            dialog.SetTitle("Options");
+            dialog.SetView(BuildOptionsPage(signedIn: false));
+            dialog.SetPositiveButton("Close", (IDialogInterfaceOnClickListener?)null);
+            dialog.Show();
+        };
+        _bottomBar.AddView(options);
         var spacer = new Space(this);
         _bottomBar.AddView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
         var version = new TextView(this) { Text = GetCurrentAppVersion(), TextSize = 11f };
@@ -1200,127 +1211,155 @@ public sealed class LauncherActivity : Activity
         return page;
     }
 
-    private View BuildOptionsPage()
+    private static readonly string[] FrameRates = ["30", "60", "90", "120"];
+    private static readonly string[] InterfaceSizes = ["80", "90", "100", "110", "120"];
+
+    private static string ReadChoice(ISharedPreferences prefs, string key, string fallback, string[] choices)
     {
-        var page = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        var saved = prefs.GetString(key, fallback);
+        return saved != null && choices.Contains(saved) ? saved : fallback;
+    }
 
-        var title = new TextView(this) { Text = "Options", TextSize = 20f };
-        title.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
-        title.SetTextColor(LauncherTheme.NanoGold);
-        title.SetPadding(Dp(12), Dp(8), Dp(12), Dp(2));
-        page.AddView(title);
+    private static int OpacityPercent(ISharedPreferences prefs)
+    {
+        var opacity = prefs.GetFloat("mobile_opacity", 0.6f);
+        return float.IsFinite(opacity) ? (int)Math.Round(Math.Clamp(opacity, 0.2f, 1f) * 100) : 60;
+    }
 
-        var scroll = new ScrollView(this);
-        var list = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        list.SetPadding(0, 0, 0, Dp(12));
-        scroll.AddView(list);
-        page.AddView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 0, 1f));
-
+    private View BuildOptionsPage(bool signedIn = true)
+    {
         var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private)!;
+        var scroll = new ScrollView(this);
+        scroll.SetBackgroundColor(LauncherTheme.Background);
+        var config = Resources?.Configuration;
+        var wide = signedIn && config != null && config.ScreenWidthDp >= 600 * Math.Max(1f, config.FontScale);
+        var columns = new LinearLayout(this) { Orientation = wide ? Orientation.Horizontal : Orientation.Vertical, BaselineAligned = false };
+        columns.SetPadding(0, 0, 0, Dp(12));
+        scroll.AddView(columns);
 
-        AddSectionRow(list, "Display");
-        AddChoiceRow(list, "Display resolution", prefs, "display_resolution", "native", new[] { "native", "1080p", "900p", "720p" });
-        AddChoiceRow(list, "Graphics", prefs, "graphics_quality", "Medium", new[] { "Low", "Medium", "High" });
-        AddChoiceRow(list, "Screen frame", prefs, "frame_mode", MobileSafeArea.DefaultMode, new[]
+        LinearLayout Column()
         {
+            var list = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            columns.AddView(list, new LinearLayout.LayoutParams(wide ? 0 : ViewGroup.LayoutParams.MatchParent,
+                ViewGroup.LayoutParams.WrapContent, wide ? 1f : 0f));
+            return list;
+        }
+
+        var display = Column();
+        void Setting(string label, string key, string fallback, string[] values, string suffix = "")
+        {
+            AddChoiceRow(display, label, ReadChoice(prefs, key, fallback, values), values,
+                value => prefs.Edit()?.PutString(key, value)?.Apply(), suffix);
+        }
+
+        AddSectionRow(display, "Display");
+        Setting("Frame rate limit", "frame_rate", MainActivity.DefaultFps, FrameRates, " FPS");
+        Setting("Interface size", "interface_size", "100", InterfaceSizes, "%");
+        Setting("Render resolution", "display_resolution", "native", ["native", "1080p", "900p", "720p"]);
+        Setting("Graphics", "graphics_quality", "Medium", ["Low", "Medium", "High"]);
+        Setting("Screen frame", "frame_mode", MobileSafeArea.DefaultMode,
+        [
             MobileSafeArea.FrameAuto, MobileSafeArea.FrameLeft, MobileSafeArea.FrameRight,
             MobileSafeArea.FrameTop, MobileSafeArea.FrameBottom, MobileSafeArea.FrameAllSides,
             MobileSafeArea.FrameOff,
+        ]);
+        Setting("Frame size", "frame_scale", "x1", ["x1", "x2", "x3", "x4"]);
+
+        var controls = Column();
+        AddSectionRow(controls, "Controls");
+        AddActionRow(controls, "Customize controls", ShowControlsEditor);
+        AddChoiceRow(controls, "Controls opacity", OpacityPercent(prefs).ToString(CultureInfo.InvariantCulture),
+            ["20", "40", "50", "60", "70", "75", "85", "90", "100"],
+            value => prefs.Edit()?.PutFloat("mobile_opacity", int.Parse(value, CultureInfo.InvariantCulture) / 100f)?.Apply(), "%");
+
+        if (signedIn)
+        {
+            AddSectionRow(controls, "Account");
+            AddActionRow(controls, "Account settings", OnAccountButtonClicked);
+        }
+
+        AddSectionRow(controls, "About");
+        AddActionRow(controls, "Logs", () => ShowCrashReporterDialog());
+        AddActionRow(controls, "Check for updates", () => _ = CheckForUpdatesAsync(true));
+        AddActionRow(controls, "Website", () => OpenUrl("https://spacestation14.com/"));
+        AddActionRow(controls, "GitHub", () => OpenUrl("https://github.com/ministation/space-station-14-client"));
+        AddActionRow(controls, "Clear cache", ConfirmClearCache);
+        return scroll;
+    }
+
+    private void ConfirmClearCache()
+    {
+        var dialog = new AlertDialog.Builder(this);
+        dialog.SetTitle("Clear cache?");
+        dialog.SetMessage("You may need to download the engine and server files again. Your account and controls will stay on this device.");
+        dialog.SetNegativeButton("Cancel", (IDialogInterfaceOnClickListener?)null);
+        dialog.SetPositiveButton("Clear", (_, _) =>
+        {
+            if (ContentDownloadService.IsDownloading)
+            {
+                Toast.MakeText(this, "Wait for the download to finish.", ToastLength.Short)?.Show();
+                return;
+            }
+            var freed = ContentCacheManager.ClearAllCache(this, _storage);
+            Toast.MakeText(this, $"Freed {ContentCacheManager.FormatBytes(freed)}", ToastLength.Short)?.Show();
         });
-
-        AddSectionRow(list, "Controls");
-        AddCycleRow(list, "Controls opacity", prefs, "mobile_opacity", 0.6f, new[] { 0.4f, 0.5f, 0.6f, 0.75f, 0.9f }, "%");
-        AddActionRow(list, "Customize controls", () => ShowControlsEditor());
-
-        AddSectionRow(list, "Account");
-        AddActionRow(list, "Account settings", () => OnAccountButtonClicked());
-
-        AddSectionRow(list, "About");
-        AddActionRow(list, "Logs", () => ShowCrashReporterDialog());
-        AddActionRow(list, "Check for updates", () => _ = CheckForUpdatesAsync(true));
-        AddActionRow(list, "Clear content cache", () => ContentCacheManager.ClearAllCache(this, _storage));
-        AddActionRow(list, "Website", () => OpenUrl("https://spacestation14.com/"));
-        AddActionRow(list, "GitHub", () => OpenUrl("https://github.com/ministation/space-station-14-client"));
-
-        return page;
+        dialog.Show();
     }
 
     private void AddSectionRow(LinearLayout list, string title)
     {
-        var text = new TextView(this) { Text = title, TextSize = 11f };
-        text.SetTextColor(LauncherTheme.SubText);
+        var text = new TextView(this) { Text = title, TextSize = 15f };
+        text.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
+        text.SetTextColor(LauncherTheme.NanoGold);
         text.SetPadding(Dp(12), Dp(12), Dp(12), Dp(4));
+        if (OperatingSystem.IsAndroidVersionAtLeast(28))
+            text.AccessibilityHeading = true;
         list.AddView(text);
     }
 
-    private Drawable CreateRowBackground()
+    private void AddChoiceRow(LinearLayout list, string label, string current, string[] values, Action<string> save, string suffix = "")
     {
+        var value = new TextView(this) { Text = current + suffix, TextSize = 14f };
+        value.SetTextColor(LauncherTheme.Foreground);
+        value.SetTypeface(Typeface.Default, TypefaceStyle.Bold);
+        AddActionRow(list, label, () =>
+        {
+            var picker = new AlertDialog.Builder(this);
+            AlertDialog? dialog = null;
+            picker.SetTitle(label);
+            picker.SetSingleChoiceItems(values.Select(v => v + suffix).ToArray(), Array.IndexOf(values, current), (_, e) =>
+            {
+                current = values[e.Which];
+                save(current);
+                value.Text = current + suffix;
+                dialog?.Dismiss();
+            });
+            picker.SetNegativeButton("Cancel", (IDialogInterfaceOnClickListener?)null);
+            dialog = picker.Show();
+        }, value);
+    }
+
+    private void AddActionRow(LinearLayout list, string label, Action action, TextView? value = null)
+    {
+        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal, Clickable = true, Focusable = true };
+        row.SetGravity(GravityFlags.CenterVertical);
+        row.SetPadding(Dp(12), Dp(6), Dp(12), Dp(6));
+        row.SetMinimumHeight(Dp(48));
         var states = new StateListDrawable();
-        states.AddState(new[] { global::Android.Resource.Attribute.StatePressed }, new ColorDrawable(LauncherTheme.Separator));
-        states.AddState(Array.Empty<int>(), new ColorDrawable(Color.Transparent));
-        return states;
-    }
-
-    private void AddCycleRow(LinearLayout list, string label, ISharedPreferences prefs, string key, float fallback, float[] values, string suffix)
-    {
-        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        row.SetGravity(GravityFlags.CenterVertical);
-        row.SetPadding(Dp(12), Dp(4), Dp(12), Dp(4));
-        var text = new TextView(this) { Text = label, TextSize = 14f };
+        states.AddState([global::Android.Resource.Attribute.StatePressed], new ColorDrawable(LauncherTheme.ControlMid));
+        states.AddState([global::Android.Resource.Attribute.StateFocused], new ColorDrawable(LauncherTheme.ControlMid));
+        states.AddState(Array.Empty<int>(), new ColorDrawable(list.ChildCount % 2 == 0 ? LauncherTheme.RowAlternate : LauncherTheme.RowBase));
+        row.Background = states;
+        row.Click += (_, _) => action();
+        var text = new TextView(this) { Text = label, TextSize = 15f };
         text.SetTextColor(LauncherTheme.Foreground);
-        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(40), 1f));
-
-        var current = prefs.GetFloat(key, fallback);
-        var button = new Button(this) { TextSize = 13f };
-        button.SetTextColor(LauncherTheme.Foreground);
-        button.Gravity = GravityFlags.Center;
-        button.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        button.SetPadding(Dp(12), 0, Dp(12), 0);
-        void UpdateLabel()
-        {
-            button.Text = ((int)Math.Round(current * 100)) + suffix;
-        }
-        UpdateLabel();
-        button.Click += (_, _) =>
-        {
-            var index = Array.FindIndex(values, v => Math.Abs(v - current) < 0.001f);
-            index = (index + 1) % values.Length;
-            current = values[index];
-            prefs.Edit()?.PutFloat(key, current)?.Apply();
-            UpdateLabel();
-        };
-        row.AddView(button, new LinearLayout.LayoutParams(Dp(92), Dp(36)));
-        list.AddView(row);
-    }
-
-    private void AddChoiceRow(LinearLayout list, string label, ISharedPreferences prefs, string key, string fallback, string[] values)
-    {
-        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        row.SetGravity(GravityFlags.CenterVertical);
-        row.SetPadding(Dp(12), Dp(4), Dp(12), Dp(4));
-        var text = new TextView(this) { Text = label, TextSize = 14f };
-        text.SetTextColor(LauncherTheme.Foreground);
-        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(40), 1f));
-
-        var current = prefs.GetString(key, fallback) ?? fallback;
-        if (Array.IndexOf(values, current) < 0)
-            current = fallback;
-        var button = new Button(this) { TextSize = 13f };
-        button.SetTextColor(LauncherTheme.Foreground);
-        button.Gravity = GravityFlags.Center;
-        button.Background = CreateAngleButtonBackground(Dp(10), AngleSide.Both);
-        button.SetPadding(Dp(12), 0, Dp(12), 0);
-        void UpdateLabel() => button.Text = current;
-        UpdateLabel();
-        button.Click += (_, _) =>
-        {
-            var index = Array.IndexOf(values, current);
-            index = (index + 1) % values.Length;
-            current = values[index];
-            prefs.Edit()?.PutString(key, current)?.Apply();
-            UpdateLabel();
-        };
-        row.AddView(button, new LinearLayout.LayoutParams(Dp(110), Dp(36)));
+        row.AddView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(8) });
+        if (value != null)
+            row.AddView(value);
+        var chevron = new TextView(this) { Text = "›", TextSize = 20f, Gravity = GravityFlags.CenterVertical | GravityFlags.End,
+            ImportantForAccessibility = ImportantForAccessibility.No };
+        chevron.SetTextColor(LauncherTheme.SubText);
+        row.AddView(chevron, new LinearLayout.LayoutParams(Dp(20), ViewGroup.LayoutParams.WrapContent));
         list.AddView(row);
     }
 
@@ -1346,10 +1385,9 @@ public sealed class LauncherActivity : Activity
                 break;
         }
 
-        // 120 fps cap: enough for 120 Hz panels, still a ceiling so an uncapped
-        // renderer cannot burn the frame budget the phone needs to stay warm.
-        intent.PutExtra("cvar_build_display.max_fps", "120");
-        intent.PutExtra("cvar_build_display.vsync", "false");
+        intent.PutExtra("cvar_build_display.max_fps", ReadChoice(prefs, "frame_rate", MainActivity.DefaultFps, FrameRates));
+        var interfaceSize = ReadChoice(prefs, "interface_size", "100", InterfaceSizes);
+        intent.PutExtra("interface_size", int.Parse(interfaceSize, CultureInfo.InvariantCulture));
         intent.PutExtra("cvar_build_light.max_shadowcasting_lights", shadows);
         intent.PutExtra("cvar_build_light.max_light_count", lights);
         intent.PutExtra("cvar_build_light.max_occluder_count", occluders);
@@ -1361,26 +1399,6 @@ public sealed class LauncherActivity : Activity
         intent.PutExtra("cvar_build_light.mobile_lightmap", "true");
         intent.PutExtra("cvar_build_particles.quality", "0");
         intent.PutExtra("cvar_build_particles.global_budget", budget);
-    }
-
-    private void AddActionRow(LinearLayout list, string label, Action action)
-    {
-        // The row itself is the target: a repeated "Open" button on every line
-        // made the list look like a wall of buttons.
-        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        row.SetGravity(GravityFlags.CenterVertical);
-        row.SetPadding(Dp(12), 0, Dp(12), 0);
-        row.Background = CreateRowBackground();
-        row.Clickable = true;
-        row.Click += (_, _) => action();
-        var text = new TextView(this) { Text = label, TextSize = 14f };
-        text.SetTextColor(LauncherTheme.Foreground);
-        row.AddView(text, new LinearLayout.LayoutParams(0, Dp(46), 1f));
-        var chevron = new TextView(this) { Text = "›", TextSize = 20f };
-        chevron.SetTextColor(LauncherTheme.SubText);
-        chevron.Gravity = GravityFlags.CenterVertical | GravityFlags.End;
-        row.AddView(chevron, new LinearLayout.LayoutParams(Dp(20), Dp(46)));
-        list.AddView(row);
     }
 
     private void ShowDirectConnectDialog()
@@ -2045,218 +2063,76 @@ public sealed class LauncherActivity : Activity
         }
     }
 
-    private sealed class MobileButtonConfig
-    {
-        public string Id { get; set; } = "";
-        public string Label { get; set; } = "";
-        public string Key { get; set; } = "";
-        public float Size { get; set; } = 50f;
-        public bool IsDeleted { get; set; }
-        public bool IsCustom { get; set; }
-        public float X { get; set; }
-        public float Y { get; set; }
-    }
-
-    private static List<MobileButtonConfig> GetDefaultButtonConfigs() => new()
-    {
-        new() { Id = "use", Label = "USE", Key = "Z", Size = 54f, X = 820, Y = 360 },
-        new() { Id = "inter", Label = "INTER", Key = "E", Size = 48f, X = 760, Y = 385 },
-        new() { Id = "sec", Label = "SEC", Key = "Secondary", Size = 46f, X = 705, Y = 405 },
-        new() { Id = "hand", Label = "HAND", Key = "X", Size = 44f, X = 820, Y = 295 },
-        new() { Id = "drop", Label = "DROP", Key = "Q", Size = 42f, X = 760, Y = 325 },
-        new() { Id = "alt", Label = "ALT", Key = "Alt", Size = 42f, X = 705, Y = 345 },
-        new() { Id = "pull", Label = "PULL", Key = "Control", Size = 44f, X = 60, Y = 240 },
-        new() { Id = "exam", Label = "EXAM", Key = "Shift", Size = 44f, X = 116, Y = 240 },
-        new() { Id = "esc", Label = "ESC", Key = "Escape", Size = 46f, X = 24, Y = 14 },
-        new() { Id = "keyb", Label = "KEYB", Key = "Keyboard", Size = 46f, X = 900, Y = 14 },
-    };
-
-    private List<MobileButtonConfig> LoadAllButtonsFromPrefs()
-    {
-        var list = GetDefaultButtonConfigs();
-        var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private);
-        var layout = prefs?.GetString("mobile_layout", "") ?? "";
-        if (string.IsNullOrWhiteSpace(layout))
-            return list;
-
-        var entries = layout.Split(';', StringSplitOptions.RemoveEmptyEntries);
-        foreach (var entry in entries)
-        {
-            var parts = entry.Split(':');
-            if (parts.Length < 2) continue;
-
-            if (parts[0] == "del" && parts.Length >= 2)
-            {
-                var delId = parts[1];
-                if (delId == "edit" || delId == "hide" || delId == "esc" || delId == "keyb") continue;
-                var existing = list.Find(b => b.Id == delId);
-                if (existing != null) existing.IsDeleted = true;
-                continue;
-            }
-
-            if (parts[0] == "custom" && parts.Length >= 5)
-            {
-                var id = parts[1];
-                var label = parts[2];
-                var key = parts[3];
-                var coords = parts[4].Split(',');
-                float cx = 400, cy = 300, cSize = 50f;
-                if (coords.Length == 2 && float.TryParse(coords[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var px)) cx = px;
-                if (coords.Length == 2 && float.TryParse(coords[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var py)) cy = py;
-                if (parts.Length >= 6 && float.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var ps)) cSize = ps;
-
-                var existing = list.Find(b => b.Id == id);
-                if (existing == null)
-                {
-                    list.Add(new MobileButtonConfig
-                    {
-                        Id = id,
-                        Label = label,
-                        Key = key,
-                        Size = cSize,
-                        X = cx,
-                        Y = cy,
-                        IsCustom = true
-                    });
-                }
-                else
-                {
-                    existing.Label = label;
-                    existing.Key = key;
-                    existing.Size = cSize;
-                    existing.X = cx;
-                    existing.Y = cy;
-                }
-                continue;
-            }
-
-            if (parts[0] == "btn" && parts.Length >= 5)
-            {
-                var id = parts[1];
-                var label = parts[2];
-                var key = parts[3];
-                var coords = parts[4].Split(',');
-                var existing = list.Find(b => b.Id == id);
-                if (existing != null)
-                {
-                    existing.Label = label;
-                    existing.Key = key;
-                    if (coords.Length == 2 && float.TryParse(coords[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var px)) existing.X = px;
-                    if (coords.Length == 2 && float.TryParse(coords[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var py)) existing.Y = py;
-                    if (parts.Length >= 6 && float.TryParse(parts[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var ps)) existing.Size = ps;
-                }
-                continue;
-            }
-
-            var btnId = parts[0];
-            var bCoords = parts[1].Split(',');
-            var bExisting = list.Find(b => b.Id == btnId);
-            if (bExisting != null)
-            {
-                if (bCoords.Length == 2 && float.TryParse(bCoords[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var px)) bExisting.X = px;
-                if (bCoords.Length == 2 && float.TryParse(bCoords[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var py)) bExisting.Y = py;
-                if (parts.Length >= 3 && float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var ps)) bExisting.Size = ps;
-            }
-        }
-
-        return list;
-    }
-
-    private void SaveAllButtonsToPrefs(List<MobileButtonConfig> buttons)
-    {
-        var parts = new List<string>();
-        foreach (var b in buttons)
-        {
-            if (b.Id == "edit" || b.Id == "hide") continue;
-
-            if (b.IsDeleted)
-            {
-                if (b.Id == "esc" || b.Id == "keyb") continue;
-                parts.Add($"del:{b.Id}");
-                continue;
-            }
-
-            if (b.IsCustom)
-            {
-                parts.Add($"custom:{b.Id}:{b.Label}:{b.Key}:{b.X.ToString("F1", CultureInfo.InvariantCulture)},{b.Y.ToString("F1", CultureInfo.InvariantCulture)}:{b.Size.ToString("F0", CultureInfo.InvariantCulture)}");
-            }
-            else
-            {
-                parts.Add($"btn:{b.Id}:{b.Label}:{b.Key}:{b.X.ToString("F1", CultureInfo.InvariantCulture)},{b.Y.ToString("F1", CultureInfo.InvariantCulture)}:{b.Size.ToString("F0", CultureInfo.InvariantCulture)}");
-            }
-        }
-
-        var serialized = string.Join(";", parts);
-        var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private);
-        prefs?.Edit()?.PutString("mobile_layout", serialized)?.Apply();
-        MainActivity.LaunchBuildCVars["mobile.controls_layout"] = serialized;
-    }
-
-    // Launcher-side pad editor: the game no longer has an edit mode, so the
-    // player drags the sticks and buttons here and the fractions are passed to
-    // the engine as cvar_build_mobile.controls_positions on the next launch.
-    private void ShowControlsEditor(Action? onClosed = null)
+    private void ShowControlsEditor()
     {
         var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private);
-        var editor = new PadEditorView(this, prefs, prefs?.GetString("mobile_positions", "") ?? "", Density);
+        var editor = new PadEditorView(this, prefs, Density);
 
         var dialog = new Dialog(this);
         dialog.RequestWindowFeature((int)WindowFeatures.NoTitle);
         dialog.SetCanceledOnTouchOutside(false);
 
-        var rootView = new FrameLayout(this);
+        var rootView = new FrameLayout(this) { MotionEventSplittingEnabled = false };
         rootView.SetBackgroundColor(Color.ParseColor("#101014"));
         rootView.AddView(editor, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
 
-        var topPanel = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        topPanel.SetBackgroundColor(Color.ParseColor("#E6101014"));
-
-        var title = new TextView(this) { Text = "Drag to move or tap to resize or remove. Save to apply.", TextSize = 12 };
-        title.SetTextColor(LauncherTheme.NanoGold);
-        title.SetPadding(Dp(12), Dp(8), Dp(12), Dp(6));
-        topPanel.AddView(title);
+        var toolbar = new LinearLayout(this) { Orientation = Orientation.Vertical, Clickable = true };
+        toolbar.SetBackgroundColor(LauncherTheme.HeaderBackground);
+        var dock = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
+        {
+            Gravity = GravityFlags.Top
+        };
+        rootView.AddView(toolbar, dock);
+        toolbar.SetOnApplyWindowInsetsListener(new SafeInsetsListener((view, insets) =>
+        {
+            var cutout = OperatingSystem.IsAndroidVersionAtLeast(28) ? insets.DisplayCutout : null;
+            var bottom = OperatingSystem.IsAndroidVersionAtLeast(30) ? insets.GetInsets(WindowInsets.Type.SystemGestures()).Bottom : 0;
+            view.SetPadding(cutout?.SafeInsetLeft ?? 0, dock.Gravity == GravityFlags.Top ? cutout?.SafeInsetTop ?? 0 : 0,
+                cutout?.SafeInsetRight ?? 0, dock.Gravity == GravityFlags.Bottom ? Math.Max(bottom, cutout?.SafeInsetBottom ?? 0) : 0);
+        }));
 
         var sizeRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         sizeRow.SetGravity(GravityFlags.CenterVertical);
-        sizeRow.SetPadding(Dp(12), 0, Dp(12), 0);
-        var sizeLabel = new TextView(this) { Text = "Tap an element to resize", TextSize = 11 };
+        sizeRow.SetPadding(Dp(12), 0, Dp(8), 0);
+        toolbar.AddView(sizeRow);
+        var sizeLabel = new TextView(this) { TextSize = 14f };
         sizeLabel.SetTextColor(LauncherTheme.Foreground);
-        sizeRow.AddView(sizeLabel, new LinearLayout.LayoutParams(0, Dp(34), 1f));
-        var sizeBar = new SeekBar(this) { Max = 240 };
-        var updatingSize = false;
-        void SyncSize()
-        {
-            updatingSize = true;
-            sizeBar.Progress = editor.HasSelection ? Math.Clamp(editor.SelectedScalePercent - 40, 0, 240) : 0;
-            sizeLabel.Text = editor.HasSelection
-                ? $"{editor.SelectedLabel} size {editor.SelectedScalePercent}%"
-                : "Tap an element to resize";
-            updatingSize = false;
-        }
-        editor.SelectionChanged += SyncSize;
+        sizeRow.AddView(sizeLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        var sizeBar = new SeekBar(this) { Min = 40, ContentDescription = "Control size" };
+        sizeRow.AddView(sizeBar, new LinearLayout.LayoutParams(0, Dp(48), 2f));
         sizeBar.ProgressChanged += (_, e) =>
         {
-            if (updatingSize || !e.FromUser || !editor.HasSelection)
+            if (!e.FromUser || !editor.HasSelection)
                 return;
-            editor.SetSelectedScale((40 + e.Progress) / 100f);
-            sizeLabel.Text = $"{editor.SelectedLabel} size {editor.SelectedScalePercent}%";
+            editor.SetSelectedScale(e.Progress / 100f);
+            sizeLabel.Text = $"{editor.SelectedLabel}: {editor.SelectedScalePercent}%";
         };
-        sizeRow.AddView(sizeBar, new LinearLayout.LayoutParams(Dp(180), Dp(34)));
-        topPanel.AddView(sizeRow);
+        var moveBar = CreateAngleButton("Move bar", 48, 112);
+        moveBar.SetAllCaps(false);
+        moveBar.Click += (_, _) =>
+        {
+            dock.Gravity = dock.Gravity == GravityFlags.Top ? GravityFlags.Bottom : GravityFlags.Top;
+            toolbar.LayoutParameters = dock;
+            toolbar.RequestApplyInsets();
+        };
+        sizeRow.AddView(moveBar);
 
         var bar = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        bar.SetPadding(Dp(8), Dp(2), Dp(8), Dp(6));
-        var remove = new Button(this) { Text = "Remove", TextSize = 11, Enabled = false };
-        remove.SetTextColor(Color.ParseColor("#FFB5AB"));
-        remove.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        remove.Click += (_, _) => editor.RemoveSelected();
-        bar.AddView(remove, new LinearLayout.LayoutParams(0, Dp(36), 1f));
+        bar.SetPadding(Dp(4), Dp(4), Dp(4), Dp(4));
+        toolbar.AddView(bar);
+        Button AddButton(string label, Action click)
+        {
+            var button = CreateAngleButton(label, 48, 0);
+            button.SetAllCaps(false);
+            button.Click += (_, _) => click();
+            bar.AddView(button, new LinearLayout.LayoutParams(0, Dp(48), 1f) { LeftMargin = Dp(4), RightMargin = Dp(4) });
+            return button;
+        }
 
-        var restore = new Button(this) { Text = "Add button", TextSize = 11 };
-        restore.SetTextColor(LauncherTheme.NanoGold);
-        restore.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        restore.Click += (_, _) =>
+        var remove = AddButton("Remove", editor.RemoveSelected);
+        remove.SetTextColor(Color.ParseColor("#FFB5AB"));
+        var restore = AddButton("Add button", () =>
         {
             var hidden = editor.HiddenButtons();
             if (hidden.Length == 0)
@@ -2267,38 +2143,32 @@ public sealed class LauncherActivity : Activity
             picker.SetItems(hidden.Select(item => item.label).ToArray(),
                 (_, e) => editor.Restore(hidden[e.Which].id));
             picker.Show();
-        };
-        void UpdateButtons()
-        {
-            remove.Enabled = editor.CanRemove;
-            restore.Enabled = editor.HiddenButtons().Length != 0;
-        }
-        editor.SelectionChanged += UpdateButtons;
-        UpdateButtons();
-        bar.AddView(restore, new LinearLayout.LayoutParams(0, Dp(36), 1f));
-
-        var resetBtn = new Button(this) { Text = "Reset", TextSize = 11 };
-        resetBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        resetBtn.SetTextColor(LauncherTheme.Foreground);
-        resetBtn.Click += (_, _) => editor.Reset();
-        bar.AddView(resetBtn, new LinearLayout.LayoutParams(0, Dp(36), 1f));
-
-        var saveBtn = new Button(this) { Text = "Save", TextSize = 11 };
-        saveBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3);
-        saveBtn.SetTextColor(LauncherTheme.Foreground);
-        saveBtn.Click += (_, _) =>
+        });
+        AddButton("Reset", editor.Reset);
+        var save = AddButton("Save", () =>
         {
             editor.Save();
             dialog.Dismiss();
-        };
-        bar.AddView(saveBtn, new LinearLayout.LayoutParams(0, Dp(36), 1f));
-        topPanel.AddView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent));
+        });
+        save.Background = LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 0);
 
-        rootView.AddView(topPanel, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent) { Gravity = GravityFlags.Top });
+        void SyncSelection()
+        {
+            remove.Enabled = editor.CanRemove;
+            remove.Alpha = remove.Enabled ? 1f : 0.5f;
+            restore.Enabled = editor.HiddenButtons().Length != 0;
+            restore.Alpha = restore.Enabled ? 1f : 0.5f;
+            sizeBar.Visibility = editor.HasSelection ? ViewStates.Visible : ViewStates.Gone;
+            sizeBar.Max = editor.MaxScalePercent;
+            sizeBar.Progress = editor.SelectedScalePercent;
+            sizeLabel.Text = editor.HasSelection
+                ? $"{editor.SelectedLabel}: {editor.SelectedScalePercent}%"
+                : "Drag to move. Tap to resize or remove. Save to apply.";
+        }
+        editor.SelectionChanged += SyncSelection;
+        SyncSelection();
 
         dialog.SetContentView(rootView);
-        dialog.DismissEvent += (_, _) => onClosed?.Invoke();
         dialog.Show();
         var window = dialog.Window;
         if (window != null)
@@ -2351,8 +2221,7 @@ public sealed class LauncherActivity : Activity
             public float Fx;
             public float Fy;
             public float Radius;
-            public bool Moved;
-            public bool Resized;
+            public bool Changed;
         }
 
         // Shared with BuildPadLayout so the launcher and the game use one table.
@@ -2385,7 +2254,7 @@ public sealed class LauncherActivity : Activity
         private const float MinRadiusFraction = 0.03f;
         private const float MaxRadiusFraction = 0.26f;
 
-        private readonly List<PadItem> _items = new();
+        private List<PadItem> _items;
         private readonly ISharedPreferences? _prefs;
         private readonly float _density;
         private readonly Paint _paint = new(PaintFlags.AntiAlias);
@@ -2400,9 +2269,10 @@ public sealed class LauncherActivity : Activity
         private bool _insetsReady;
         private PadItem? _dragging;
         private PadItem? _selected;
-        private float _downX;
-        private float _downY;
-        private bool _moved;
+        private readonly float _touchSlop;
+        private int _pointerId;
+        private Vector2 _dragStart;
+        private Vector2 _dragDelta;
 
         public event Action? SelectionChanged;
         public string SelectedLabel => _selected?.Label ?? "none";
@@ -2459,48 +2329,28 @@ public sealed class LauncherActivity : Activity
             ? 100
             : (int)Math.Round(_selected.Radius / DefaultRadius(_selected.Id) * 100f);
 
+        public int MaxScalePercent => _selected == null
+            ? 100
+            : Math.Min(280, (int)Math.Round(MaxRadiusFraction * 100f / DefaultRadius(_selected.Id)));
+
         public void SetSelectedScale(float scale)
         {
             if (_selected == null)
                 return;
             var radius = DefaultRadius(_selected.Id) * Math.Clamp(scale, 0.4f, 2.8f);
             _selected.Radius = Math.Clamp(radius, MinRadiusFraction, MaxRadiusFraction);
-            _selected.Resized = true;
-            Save();
+            _selected.Changed = true;
             Invalidate();
         }
 
-        public PadEditorView(Context context, ISharedPreferences? prefs, string saved, float density) : base(context)
+        public PadEditorView(Context context, ISharedPreferences? prefs, float density) : base(context)
         {
             _prefs = prefs;
             _hidden = ReadHidden(prefs);
             _density = density;
+            _touchSlop = ViewConfiguration.Get(context)?.ScaledTouchSlop ?? (int)(8f * density);
+            _items = ReadItems(prefs);
             UpdateScreenFrame();
-            ResetItems();
-            foreach (var entry in saved.Split(';', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var at = entry.IndexOf('@');
-                if (at <= 0)
-                    continue;
-                var coords = entry[(at + 1)..].Split(',');
-                if (coords.Length < 2)
-                    continue;
-                if (!float.TryParse(coords[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var fx) ||
-                    !float.TryParse(coords[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var fy))
-                    continue;
-                var item = _items.Find(i => i.Id == entry[..at]);
-                if (item == null)
-                    continue;
-                item.Fx = fx;
-                item.Fy = fy;
-                item.Moved = true;
-                if (coords.Length >= 3 &&
-                    float.TryParse(coords[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var r))
-                {
-                    item.Radius = Math.Clamp(r, MinRadiusFraction, MaxRadiusFraction);
-                    item.Resized = true;
-                }
-            }
             Focusable = true;
             FocusableInTouchMode = true;
             // The dialog window is laid out edge to edge with the cutout reported,
@@ -2550,16 +2400,41 @@ public sealed class LauncherActivity : Activity
             _originY = location[1];
         }
 
-        private void ResetItems()
+        private static List<PadItem> ReadItems(ISharedPreferences? prefs)
         {
-            _items.Clear();
+            var items = new List<PadItem>(Defaults.Length);
             foreach (var (id, label, fx, fy, radius) in Defaults)
-                _items.Add(new PadItem { Id = id, Label = label, Fx = fx, Fy = fy, Radius = radius });
+                items.Add(new PadItem { Id = id, Label = label, Fx = fx, Fy = fy, Radius = radius });
+
+            var saved = prefs?.GetString("mobile_positions", "") ?? "";
+            foreach (var entry in saved.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var at = entry.IndexOf('@');
+                if (at <= 0)
+                    continue;
+                var coords = entry[(at + 1)..].Split(',');
+                if (coords.Length < 2)
+                    continue;
+                if (!float.TryParse(coords[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var fx) ||
+                    !float.TryParse(coords[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var fy) ||
+                    !float.IsFinite(fx) || !float.IsFinite(fy))
+                    continue;
+                var id = entry[..at];
+                var item = items.Find(i => i.Id == id);
+                if (item == null)
+                    continue;
+                item.Fx = fx;
+                item.Fy = fy;
+                item.Changed = true;
+                if (coords.Length >= 3 && float.TryParse(coords[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var r) && float.IsFinite(r))
+                    item.Radius = Math.Clamp(r, MinRadiusFraction, MaxRadiusFraction);
+            }
+            return items;
         }
 
         public void Reset()
         {
-            ResetItems();
+            _items = ReadItems(null);
             _selected = null;
             _dragging = null;
             _hidden.Clear();
@@ -2570,17 +2445,13 @@ public sealed class LauncherActivity : Activity
 
         public void Save()
         {
+            UpdateScreenFrame();
             var entries = new List<string>();
             foreach (var item in _items)
             {
-                if (!item.Moved && !item.Resized)
+                if (!item.Changed)
                     continue;
-                // Save the centre the preview actually draws (after the safe area
-                // clamp), not the raw finger position: the game then reproduces
-                // exactly what the player saw in the editor.
-                UpdateScreenFrame();
-                var radiusPx = item.Radius * _screenH;
-                var center = ClampToSafe(new Vector2(item.Fx * _screenW, item.Fy * _screenH), radiusPx);
+                var center = Center(item);
                 var fx = center.X / _screenW;
                 var fy = center.Y / _screenH;
                 // Third field is the radius as a fraction of screen height; the
@@ -2607,49 +2478,29 @@ public sealed class LauncherActivity : Activity
         public static string BuildLayout(ISharedPreferences? prefs, int screenW, int screenH,
             (int Left, int Top, int Right, int Bottom) insets)
         {
-            var saved = prefs?.GetString("mobile_positions", "") ?? "";
-            var byId = new Dictionary<string, (float Fx, float Fy, float R)>();
-            foreach (var entry in saved.Split(';', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var at = entry.IndexOf('@');
-                if (at <= 0)
-                    continue;
-                var coords = entry[(at + 1)..].Split(',');
-                if (coords.Length < 2)
-                    continue;
-                if (!float.TryParse(coords[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var fx) ||
-                    !float.TryParse(coords[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var fy))
-                    continue;
-                if (coords.Length < 3 ||
-                    !float.TryParse(coords[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var r))
-                    continue;
-                byId[entry[..at]] = (fx, fy, r);
-            }
-
             var hasScreen = screenW > 0 && screenH > 0;
             var frame = hasScreen
                 ? ClampFrame(screenW, screenH, insets)
                 : (Left: 0f, Top: 0f, Right: 0f, Bottom: 0f);
             var entries = new List<string>();
             var hidden = ReadHidden(prefs);
-            foreach (var (id, _, fx, fy, radius) in Defaults)
+            foreach (var item in ReadItems(prefs))
             {
-                if (hidden.Contains(id))
+                if (hidden.Contains(item.Id))
                     continue;
-                var item = byId.TryGetValue(id, out var savedItem) ? savedItem : (Fx: fx, Fy: fy, R: radius);
                 var outFx = item.Fx;
                 var outFy = item.Fy;
                 if (hasScreen)
                 {
                     var clamped = ClampCenter(new Vector2(item.Fx * screenW, item.Fy * screenH),
-                        item.R * screenH, screenW, screenH, frame);
+                        item.Radius * screenH, screenW, screenH, frame);
                     outFx = clamped.X / screenW;
                     outFy = clamped.Y / screenH;
                 }
 
-                entries.Add($"{id}@{outFx.ToString("F4", CultureInfo.InvariantCulture)}," +
+                entries.Add($"{item.Id}@{outFx.ToString("F4", CultureInfo.InvariantCulture)}," +
                             $"{outFy.ToString("F4", CultureInfo.InvariantCulture)}," +
-                            $"{item.R.ToString("F4", CultureInfo.InvariantCulture)}");
+                            $"{item.Radius.ToString("F4", CultureInfo.InvariantCulture)}");
             }
 
             return string.Join(";", entries);
@@ -2679,7 +2530,6 @@ public sealed class LauncherActivity : Activity
         // passes to mobile.safe_area_* without any surface scaling.
         private (int Left, int Top, int Right, int Bottom) RawSafeInsets()
         {
-            UpdateScreenFrame();
             if (_insetsReady)
                 return (_safeLeft, _safeTop, _safeRight, _safeBottom);
 
@@ -2695,11 +2545,25 @@ public sealed class LauncherActivity : Activity
             return ClampCenter(center, radius, _screenW, _screenH, frame);
         }
 
+        private Vector2 Center(PadItem item)
+        {
+            var radius = item.Radius * _screenH;
+            var center = ClampToSafe(new Vector2(item.Fx * _screenW, item.Fy * _screenH), radius);
+            // Preview the delta from the original grab point until the owner lifts their finger.
+            return item == _dragging ? ClampToSafe(center + _dragDelta, radius) : center;
+        }
+
+        protected override void OnLayout(bool changed, int left, int top, int right, int bottom)
+        {
+            base.OnLayout(changed, left, top, right, bottom);
+            UpdateScreenFrame();
+        }
+
         protected override void OnDraw(Canvas canvas)
         {
             base.OnDraw(canvas);
             canvas.DrawColor(Color.Argb(255, 26, 29, 38));
-            UpdateScreenFrame();
+            _paint.SetStyle(Paint.Style.Fill);
 
             foreach (var item in _items)
             {
@@ -2707,7 +2571,7 @@ public sealed class LauncherActivity : Activity
                     continue;
                 var radiusPx = item.Radius * _screenH;
                 var isStick = item.Id == "stick" || item.Id == "aim";
-                var clamped = ClampToSafe(new Vector2(item.Fx * _screenW, item.Fy * _screenH), radiusPx);
+                var clamped = Center(item);
                 // Screen point to canvas point: the view sits below the status bar.
                 var cx = clamped.X - _originX;
                 var cy = clamped.Y - _originY;
@@ -2717,11 +2581,10 @@ public sealed class LauncherActivity : Activity
                     DrawButton(canvas, cx, cy, radiusPx, item.Label, AccentOf(item.Id));
             }
 
-            if (_selected != null)
+            if ((_dragging ?? _selected) is { } selected)
             {
-                var selectedRadius = _selected.Radius * _screenH;
-                var selectedCenter = ClampToSafe(
-                    new Vector2(_selected.Fx * _screenW, _selected.Fy * _screenH), selectedRadius);
+                var selectedRadius = selected.Radius * _screenH;
+                var selectedCenter = Center(selected);
                 _paint.SetStyle(Paint.Style.Stroke);
                 _paint.StrokeWidth = MathF.Max(3f, _density * 2f);
                 _paint.Color = Color.Argb(255, 255, 215, 0);
@@ -2783,7 +2646,7 @@ public sealed class LauncherActivity : Activity
             (int)(a.G + (b.G - a.G) * t),
             (int)(a.B + (b.B - a.B) * t));
 
-        public static void DrawButton(Canvas canvas, float cx, float cy, float radius, string label, Color accent)
+        private void DrawButton(Canvas canvas, float cx, float cy, float radius, string label, Color accent)
         {
             var unit = MathF.Max(3f, MathF.Round(radius / 6f));
             var face = FaceOf(accent);
@@ -2805,7 +2668,7 @@ public sealed class LauncherActivity : Activity
                 Color.Argb(245, 248, 250, 255));
         }
 
-        public static void DrawStick(Canvas canvas, Paint paint, float cx, float cy, float radius, bool aim)
+        private void DrawStick(Canvas canvas, Paint paint, float cx, float cy, float radius, bool aim)
         {
             var unit = MathF.Max(2f, MathF.Round(radius / 7f));
             DrawDisc(canvas, cx, cy, radius,
@@ -2850,10 +2713,10 @@ public sealed class LauncherActivity : Activity
             Pix(reach, -s); Pix(reach + s, 0); Pix(reach, s);
         }
 
-        private static void DrawDisc(Canvas canvas, float cx, float cy, float radius,
+        private void DrawDisc(Canvas canvas, float cx, float cy, float radius,
             Color face, Color light, Color dark, Color border, float unit, bool pressed)
         {
-            var paint = new Paint(PaintFlags.AntiAlias);
+            var paint = _paint;
             var rows = Math.Max(2, (int)MathF.Ceiling(radius / unit) * 2);
             var rowHeight = radius * 2f / rows;
             var topColor = pressed ? dark : light;
@@ -2939,9 +2802,9 @@ public sealed class LauncherActivity : Activity
             return MathF.Max(0f, columns) * unit;
         }
 
-        private static void DrawPixelText(Canvas canvas, string text, float left, float top, float unit, Color color)
+        private void DrawPixelText(Canvas canvas, string text, float left, float top, float unit, Color color)
         {
-            var paint = new Paint(PaintFlags.AntiAlias);
+            var paint = _paint;
             paint.Color = color;
             var x = left;
             foreach (var raw in text)
@@ -2976,581 +2839,65 @@ public sealed class LauncherActivity : Activity
         {
             if (e == null)
                 return false;
-            switch (e.ActionMasked)
+
+            var action = e.ActionMasked;
+            if (action == MotionEventActions.Down)
             {
-                case MotionEventActions.Down:
+                UpdateScreenFrame();
+                _pointerId = e.GetPointerId(0);
+                _dragStart = new Vector2(e.GetX(), e.GetY());
+                _dragDelta = Vector2.Zero;
+                _dragging = null;
+                var point = _dragStart + new Vector2(_originX, _originY);
+                var best = float.PositiveInfinity;
+                foreach (var item in _items)
                 {
-                    UpdateScreenFrame();
-                    var touchX = e.GetX() + _originX;
-                    var touchY = e.GetY() + _originY;
-                    var best = 44f * _density;
-                    PadItem? found = null;
-                    foreach (var item in _items)
+                    if (_hidden.Contains(item.Id))
+                        continue;
+                    var radius = MathF.Max(24f * _density, item.Radius * _screenH);
+                    var distance = Vector2.DistanceSquared(point, Center(item));
+                    if (distance <= best && distance <= radius * radius)
                     {
-                        if (_hidden.Contains(item.Id))
-                            continue;
-                        var itemRadius = item.Radius * _screenH;
-                        var itemCenter = ClampToSafe(
-                            new Vector2(item.Fx * _screenW, item.Fy * _screenH), itemRadius);
-                        var dx = touchX - itemCenter.X;
-                        var dy = touchY - itemCenter.Y;
-                        var dist = MathF.Sqrt(dx * dx + dy * dy);
-                        if (dist <= MathF.Max(best, itemRadius))
-                        {
-                            best = dist;
-                            found = item;
-                        }
+                        best = distance;
+                        _dragging = item;
                     }
-                    _dragging = found;
-                    _downX = e.GetX();
-                    _downY = e.GetY();
-                    _moved = false;
-                    Invalidate();
-                    return found != null;
                 }
-                case MotionEventActions.Move:
-                {
-                    if (_dragging == null)
-                        return false;
-                    if (!_moved &&
-                        MathF.Abs(e.GetX() - _downX) + MathF.Abs(e.GetY() - _downY) > 8f * _density)
-                        _moved = true;
-                    if (!_moved)
-                        return true;
-                    _dragging.Fx = Math.Clamp((e.GetX() + _originX) / _screenW, 0.01f, 0.99f);
-                    _dragging.Fy = Math.Clamp((e.GetY() + _originY) / _screenH, 0.01f, 0.99f);
-                    Invalidate();
-                    return true;
-                }
-                case MotionEventActions.Up:
-                case MotionEventActions.Cancel:
-                {
-                    if (_dragging == null)
-                        return false;
-                    if (_moved)
-                    {
-                        _dragging.Moved = true;
-                        Save();
-                    }
-                    else
-                    {
-                        _selected = _dragging;
-                        SelectionChanged?.Invoke();
-                    }
-                    _dragging = null;
-                    _moved = false;
-                    Invalidate();
-                    return true;
-                }
+                Invalidate();
+                return _dragging != null;
             }
+
+            if (_dragging == null)
+                return false;
+            var index = e.FindPointerIndex(_pointerId);
+            if (action == MotionEventActions.Cancel || index < 0)
+            {
+                _dragging = null;
+                Invalidate();
+                return true;
+            }
+            if (action != MotionEventActions.Move &&
+                (action is not (MotionEventActions.Up or MotionEventActions.PointerUp) || index != e.ActionIndex))
+                return true;
+
+            var delta = new Vector2(e.GetX(index), e.GetY(index)) - _dragStart;
+            if (_dragDelta != Vector2.Zero || delta.LengthSquared() > _touchSlop * _touchSlop)
+                _dragDelta = delta;
+            if (action != MotionEventActions.Move)
+            {
+                if (_dragDelta != Vector2.Zero && _screenW > 0 && _screenH > 0)
+                {
+                    var center = Center(_dragging);
+                    _dragging.Fx = center.X / _screenW;
+                    _dragging.Fy = center.Y / _screenH;
+                    _dragging.Changed = true;
+                }
+                _selected = _dragging;
+                _dragging = null;
+                SelectionChanged?.Invoke();
+            }
+            Invalidate();
             return true;
         }
-    }
-    // [SolomonNumb1] settings dialog: opacity, resolution, FPS limits, and cache management
-    private void ShowSettingsDialog()
-    {
-        var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private);
-        var density = Resources!.DisplayMetrics!.Density;
-
-        var builder = new AlertDialog.Builder(this);
-        builder.SetTitle("Settings");
-
-        var scrollView = new ScrollView(this);
-        var view = new LinearLayout(this)
-        {
-            Orientation = Orientation.Vertical
-        };
-        view.SetPadding((int)(16 * density), (int)(12 * density), (int)(16 * density), (int)(12 * density));
-        scrollView.AddView(view);
-
-        var toolsRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var logsBtn = new Button(this) { Text = "Logs", TextSize = 11 };
-        logsBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 0);
-        logsBtn.SetTextColor(LauncherTheme.Foreground);
-        logsBtn.LayoutParameters = new LinearLayout.LayoutParams(0, (int)(34 * density), 1f)
-        {
-            BottomMargin = (int)(8 * density)
-        };
-        logsBtn.Click += (_, _) => ShowCrashReporterDialog();
-        toolsRow.AddView(logsBtn);
-        view.AddView(toolsRow);
-
-        var opacityLabel = new TextView(this)
-        {
-            Text = "Controls Opacity:",
-            TextSize = 13,
-            Typeface = global::Android.Graphics.Typeface.DefaultBold
-        };
-        opacityLabel.SetTextColor(LauncherTheme.Foreground);
-        view.AddView(opacityLabel);
-
-        var currentOpacity = prefs?.GetFloat("mobile_opacity", 0.6f) ?? 0.6f;
-        var opacityBtnsLayout = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var opacities = new (string text, float val)[]
-        {
-            ("50%", 0.5f),
-            ("70%", 0.7f),
-            ("85%", 0.85f),
-            ("100%", 1.0f)
-        };
-
-        var opBtnList = new List<Button>();
-        foreach (var (text, val) in opacities)
-        {
-            var btn = new Button(this)
-            {
-                Text = text,
-                TextSize = 11
-            };
-            btn.Background = Math.Abs(currentOpacity - val) < 0.05f 
-                ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3) 
-                : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-            btn.SetTextColor(LauncherTheme.Foreground);
-            var lp = new LinearLayout.LayoutParams(0, (int)(32 * density), 1f);
-            lp.SetMargins((int)(2 * density), (int)(4 * density), (int)(2 * density), (int)(10 * density));
-            btn.LayoutParameters = lp;
-            btn.Click += (_, _) =>
-            {
-                prefs?.Edit()?.PutFloat("mobile_opacity", val)?.Apply();
-                MainActivity.LaunchBuildCVars["mobile.controls_opacity"] = val.ToString("F2", CultureInfo.InvariantCulture);
-                foreach (var b in opBtnList)
-                    b.Background = (b == btn) ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3) : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-            };
-            opBtnList.Add(btn);
-            opacityBtnsLayout.AddView(btn);
-        }
-        view.AddView(opacityBtnsLayout);
-
-        var resLabel = new TextView(this)
-        {
-            Text = "Display Resolution:",
-            TextSize = 13,
-            Typeface = global::Android.Graphics.Typeface.DefaultBold
-        };
-        resLabel.SetTextColor(LauncherTheme.Foreground);
-        var resLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        resLp.SetMargins(0, (int)(8 * density), 0, 0);
-        resLabel.LayoutParameters = resLp;
-        view.AddView(resLabel);
-
-        var currentRes = prefs?.GetString("display_resolution", "native") ?? "native";
-        var resBtnsLayout = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var resolutions = new (string text, string val)[]
-        {
-            ("Native", "native"),
-            ("900p", "900p"),
-            ("720p", "720p")
-        };
-
-        var resBtnList = new List<Button>();
-        foreach (var (text, val) in resolutions)
-        {
-            var btn = new Button(this)
-            {
-                Text = text,
-                TextSize = 11
-            };
-            btn.Background = currentRes == val 
-                ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3) 
-                : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-            btn.SetTextColor(LauncherTheme.Foreground);
-            var lp = new LinearLayout.LayoutParams(0, (int)(32 * density), 1f);
-            lp.SetMargins((int)(2 * density), (int)(4 * density), (int)(2 * density), (int)(10 * density));
-            btn.LayoutParameters = lp;
-            btn.Click += (_, _) =>
-            {
-                prefs?.Edit()?.PutString("display_resolution", val)?.Apply();
-                foreach (var b in resBtnList)
-                    b.Background = (b == btn) ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3) : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-            };
-            resBtnList.Add(btn);
-            resBtnsLayout.AddView(btn);
-        }
-        view.AddView(resBtnsLayout);
-
-        var listHeader = new TextView(this)
-        {
-            Text = "Button Customization:",
-            TextSize = 13,
-            Typeface = global::Android.Graphics.Typeface.DefaultBold
-        };
-        listHeader.SetTextColor(LauncherTheme.Foreground);
-        var lhp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        lhp.SetMargins(0, (int)(10 * density), 0, (int)(6 * density));
-        listHeader.LayoutParameters = lhp;
-        view.AddView(listHeader);
-
-        var buttons = LoadAllButtonsFromPrefs();
-        var buttonsContainer = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        view.AddView(buttonsContainer);
-
-        void PopulateButtonsList()
-        {
-            buttonsContainer.RemoveAllViews();
-            foreach (var b in buttons)
-            {
-                var card = new LinearLayout(this)
-                {
-                    Orientation = Orientation.Horizontal,
-                    BaselineAligned = false
-                };
-                card.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-                card.SetPadding((int)(10 * density), (int)(6 * density), (int)(10 * density), (int)(6 * density));
-                var clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-                clp.SetMargins(0, (int)(2 * density), 0, (int)(2 * density));
-                card.LayoutParameters = clp;
-
-                var textCol = new LinearLayout(this) { Orientation = Orientation.Vertical };
-                var tclp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
-                textCol.LayoutParameters = tclp;
-
-                var title = new TextView(this)
-                {
-                    Text = b.Label + (b.IsDeleted ? " (Hidden)" : ""),
-                    TextSize = 12,
-                    Typeface = global::Android.Graphics.Typeface.DefaultBold
-                };
-                title.SetTextColor(b.IsDeleted ? LauncherTheme.SubText : LauncherTheme.Foreground);
-                textCol.AddView(title);
-
-                var subtitle = new TextView(this)
-                {
-                    Text = $"Key: {b.Key} | Size: {b.Size:F0}px" + (b.IsCustom ? " | Custom" : ""),
-                    TextSize = 10
-                };
-                subtitle.SetTextColor(LauncherTheme.SubText);
-                textCol.AddView(subtitle);
-                card.AddView(textCol);
-
-                var curBtn = b;
-
-                var editBtn = new Button(this)
-                {
-                    Text = "Edit",
-                    TextSize = 10
-                };
-                editBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3);
-                editBtn.SetTextColor(LauncherTheme.Foreground);
-                var elp = new LinearLayout.LayoutParams((int)(56 * density), (int)(32 * density));
-                elp.SetMargins((int)(3 * density), 0, (int)(3 * density), 0);
-                editBtn.LayoutParameters = elp;
-                editBtn.Click += (_, _) =>
-                {
-                    ShowEditButtonDialog(curBtn, () =>
-                    {
-                        SaveAllButtonsToPrefs(buttons);
-                        PopulateButtonsList();
-                    });
-                };
-                card.AddView(editBtn);
-
-                var toggleBtn = new Button(this)
-                {
-                    Text = curBtn.IsDeleted ? "Show" : (curBtn.IsCustom ? "Del" : "Hide"),
-                    TextSize = 10
-                };
-                toggleBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-                toggleBtn.SetTextColor(curBtn.IsDeleted ? LauncherTheme.ControlHigh : LauncherTheme.SubText);
-                var tglp = new LinearLayout.LayoutParams((int)(56 * density), (int)(32 * density));
-                toggleBtn.LayoutParameters = tglp;
-                toggleBtn.Click += (_, _) =>
-                {
-                    if (curBtn.IsCustom && !curBtn.IsDeleted)
-                    {
-                        buttons.Remove(curBtn);
-                    }
-                    else
-                    {
-                        curBtn.IsDeleted = !curBtn.IsDeleted;
-                    }
-                    SaveAllButtonsToPrefs(buttons);
-                    PopulateButtonsList();
-                };
-                card.AddView(toggleBtn);
-
-                buttonsContainer.AddView(card);
-            }
-        }
-
-        PopulateButtonsList();
-
-        var addBtn = new Button(this)
-        {
-            Text = "+ Add Custom Button",
-            TextSize = 12
-        };
-        addBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 3);
-        addBtn.SetTextColor(LauncherTheme.Foreground);
-        var alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, (int)(36 * density));
-        alp.SetMargins(0, (int)(8 * density), 0, (int)(4 * density));
-        addBtn.LayoutParameters = alp;
-        addBtn.Click += (_, _) =>
-        {
-            ShowAddButtonDialog((newBtn) =>
-            {
-                buttons.Add(newBtn);
-                SaveAllButtonsToPrefs(buttons);
-                PopulateButtonsList();
-            });
-        };
-        view.AddView(addBtn);
-
-        var resetBtn = new Button(this)
-        {
-            Text = "Reset All Controls to Default",
-            TextSize = 11
-        };
-        resetBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        resetBtn.SetTextColor(LauncherTheme.SubText);
-        var rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, (int)(34 * density));
-        rlp.SetMargins(0, (int)(4 * density), 0, 0);
-        resetBtn.LayoutParameters = rlp;
-        resetBtn.Click += (_, _) =>
-        {
-            prefs?.Edit()?.Remove("mobile_layout")?.Apply();
-            MainActivity.LaunchBuildCVars["mobile.controls_layout"] = "";
-            buttons = GetDefaultButtonConfigs();
-            PopulateButtonsList();
-            Toast.MakeText(this, "Controls layout reset to default", ToastLength.Short)?.Show();
-        };
-        view.AddView(resetBtn);
-
-        var cacheHeader = new TextView(this)
-        {
-            Text = "Server Assets Cache:",
-            TextSize = 13,
-            Typeface = global::Android.Graphics.Typeface.DefaultBold
-        };
-        cacheHeader.SetTextColor(LauncherTheme.Foreground);
-        var clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        clp.SetMargins(0, (int)(12 * density), 0, (int)(4 * density));
-        cacheHeader.LayoutParameters = clp;
-        view.AddView(cacheHeader);
-
-        var cacheSizeBytes = ContentCacheManager.GetTotalCacheSizeBytes(this);
-        var clearCacheBtn = new Button(this)
-        {
-            Text = $"Clear Server Cache ({ContentCacheManager.FormatBytes(cacheSizeBytes)})",
-            TextSize = 11
-        };
-        clearCacheBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        clearCacheBtn.SetTextColor(Color.ParseColor("#ef4444"));
-        var cblp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, (int)(34 * density));
-        cblp.SetMargins(0, (int)(4 * density), 0, 0);
-        clearCacheBtn.LayoutParameters = cblp;
-        clearCacheBtn.Click += (_, _) =>
-        {
-            var freed = ContentCacheManager.ClearAllCache(this, _storage);
-            clearCacheBtn.Text = "Clear Server Cache (0 MB)";
-            Toast.MakeText(this, $"Cleared {ContentCacheManager.FormatBytes(freed)} of server assets", ToastLength.Short)?.Show();
-        };
-        view.AddView(clearCacheBtn);
-
-        var infoText = new TextView(this)
-        {
-            Text = "In-game: tap EDIT at the top to reposition buttons by dragging.",
-            TextSize = 10
-        };
-        infoText.SetTextColor(LauncherTheme.SubText);
-        var ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        ilp.SetMargins(0, (int)(8 * density), 0, (int)(4 * density));
-        infoText.LayoutParameters = ilp;
-        view.AddView(infoText);
-
-        builder.SetView(scrollView);
-        builder.SetPositiveButton("Close", (IDialogInterfaceOnClickListener?)null);
-        builder.Show();
-    }
-
-    private void ShowEditButtonDialog(MobileButtonConfig btn, Action onSaved)
-    {
-        var density = Resources?.DisplayMetrics?.Density ?? 1.0f;
-        var builder = new AlertDialog.Builder(this);
-        builder.SetTitle($"Configure: {btn.Label}");
-
-        var view = new LinearLayout(this)
-        {
-            Orientation = Orientation.Vertical
-        };
-        view.SetPadding((int)(16 * density), (int)(12 * density), (int)(16 * density), (int)(12 * density));
-
-        var nameLabel = new TextView(this) { Text = "Button Label:", TextSize = 11 };
-        nameLabel.SetTextColor(LauncherTheme.SubText);
-        view.AddView(nameLabel);
-
-        var nameInput = new EditText(this) { Text = btn.Label, TextSize = 13 };
-        nameInput.SetTextColor(LauncherTheme.Foreground);
-        nameInput.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        view.AddView(nameInput);
-
-        var keyLabel = new TextView(this) { Text = "Key Code (e.g. E, Space, Return, Shift):", TextSize = 11 };
-        keyLabel.SetTextColor(LauncherTheme.SubText);
-        var klp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        klp.SetMargins(0, (int)(8 * density), 0, 0);
-        keyLabel.LayoutParameters = klp;
-        view.AddView(keyLabel);
-
-        var keyInput = new EditText(this) { Text = btn.Key, TextSize = 13 };
-        keyInput.SetTextColor(LauncherTheme.Foreground);
-        keyInput.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        view.AddView(keyInput);
-
-        var quickRow1 = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var qlp1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        qlp1.SetMargins(0, (int)(4 * density), 0, 0);
-        quickRow1.LayoutParameters = qlp1;
-        string[] quickKeys1 = ["E", "F", "R", "C", "T", "Tab", "Space"];
-        foreach (var k in quickKeys1)
-        {
-            var qBtn = new Button(this) { Text = k, TextSize = 9 };
-            qBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 2);
-            qBtn.SetTextColor(LauncherTheme.Foreground);
-            var qp = new LinearLayout.LayoutParams(0, (int)(28 * density), 1f);
-            qp.SetMargins((int)(1 * density), 0, (int)(1 * density), 0);
-            qBtn.LayoutParameters = qp;
-            var keyVal = k;
-            qBtn.Click += (_, _) =>
-            {
-                keyInput.Text = keyVal;
-                if (string.IsNullOrWhiteSpace(nameInput.Text) || nameInput.Text == btn.Key)
-                    nameInput.Text = keyVal;
-            };
-            quickRow1.AddView(qBtn);
-        }
-        view.AddView(quickRow1);
-
-        var quickRow2 = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var qlp2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        qlp2.SetMargins(0, (int)(4 * density), 0, 0);
-        quickRow2.LayoutParameters = qlp2;
-        string[] quickKeys2 = ["Shift", "Control", "Alt", "1", "2", "3", "4", "Return"];
-        foreach (var k in quickKeys2)
-        {
-            var qBtn = new Button(this) { Text = k, TextSize = 9 };
-            qBtn.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 2);
-            qBtn.SetTextColor(LauncherTheme.Foreground);
-            var qp = new LinearLayout.LayoutParams(0, (int)(28 * density), 1f);
-            qp.SetMargins((int)(1 * density), 0, (int)(1 * density), 0);
-            qBtn.LayoutParameters = qp;
-            var keyVal = k;
-            qBtn.Click += (_, _) =>
-            {
-                keyInput.Text = keyVal;
-                if (string.IsNullOrWhiteSpace(nameInput.Text) || nameInput.Text == btn.Key)
-                    nameInput.Text = keyVal;
-            };
-            quickRow2.AddView(qBtn);
-        }
-        view.AddView(quickRow2);
-
-        var sizeLabel = new TextView(this) { Text = "Button Size:", TextSize = 11 };
-        sizeLabel.SetTextColor(LauncherTheme.SubText);
-        var slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        slp.SetMargins(0, (int)(8 * density), 0, 0);
-        sizeLabel.LayoutParameters = slp;
-        view.AddView(sizeLabel);
-
-        var sizeRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
-        var sizes = new (string text, float val)[]
-        {
-            ("40px", 40f),
-            ("50px", 50f),
-            ("60px", 60f),
-            ("72px", 72f)
-        };
-        var currentSize = btn.Size;
-        var sizeBtnList = new List<Button>();
-        foreach (var (st, sv) in sizes)
-        {
-            var sBtn = new Button(this) { Text = st, TextSize = 9 };
-            sBtn.Background = Math.Abs(currentSize - sv) < 5f 
-                ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 2) 
-                : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 2);
-            sBtn.SetTextColor(LauncherTheme.Foreground);
-            var sp = new LinearLayout.LayoutParams(0, (int)(28 * density), 1f);
-            sp.SetMargins((int)(1 * density), 0, (int)(1 * density), 0);
-            sBtn.LayoutParameters = sp;
-            var valCapture = sv;
-            sBtn.Click += (_, _) =>
-            {
-                currentSize = valCapture;
-                foreach (var sb in sizeBtnList)
-                    sb.Background = (sb == sBtn) ? LauncherTheme.CreateBox(LauncherTheme.ControlHigh, 2) : LauncherTheme.CreateBox(LauncherTheme.ControlMid, 2);
-            };
-            sizeBtnList.Add(sBtn);
-            sizeRow.AddView(sBtn);
-        }
-        view.AddView(sizeRow);
-
-        builder.SetView(view);
-        builder.SetPositiveButton("Save", (_, _) =>
-        {
-            btn.Label = string.IsNullOrWhiteSpace(nameInput.Text) ? "BTN" : nameInput.Text.Trim();
-            btn.Key = string.IsNullOrWhiteSpace(keyInput.Text) ? btn.Label : keyInput.Text.Trim();
-            btn.Size = currentSize;
-            onSaved();
-            Toast.MakeText(this, $"Saved button \"{btn.Label}\"", ToastLength.Short)?.Show();
-        });
-        builder.SetNegativeButton("Cancel", (IDialogInterfaceOnClickListener?)null);
-        builder.Show();
-    }
-
-    private void ShowAddButtonDialog(Action<MobileButtonConfig> onAdded)
-    {
-        var density = Resources?.DisplayMetrics?.Density ?? 1.0f;
-        var builder = new AlertDialog.Builder(this);
-        builder.SetTitle("New Screen Button");
-
-        var view = new LinearLayout(this)
-        {
-            Orientation = Orientation.Vertical
-        };
-        view.SetPadding((int)(16 * density), (int)(12 * density), (int)(16 * density), (int)(12 * density));
-
-        var nameLabel = new TextView(this) { Text = "Button Label (e.g. E, F, TAB):", TextSize = 11 };
-        nameLabel.SetTextColor(LauncherTheme.SubText);
-        view.AddView(nameLabel);
-
-        var nameInput = new EditText(this) { Text = "E", TextSize = 13 };
-        nameInput.SetTextColor(LauncherTheme.Foreground);
-        nameInput.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        view.AddView(nameInput);
-
-        var keyLabel = new TextView(this) { Text = "Key Code (e.g. E, Space, Return, Shift):", TextSize = 11 };
-        keyLabel.SetTextColor(LauncherTheme.SubText);
-        var klp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
-        klp.SetMargins(0, (int)(8 * density), 0, 0);
-        keyLabel.LayoutParameters = klp;
-        view.AddView(keyLabel);
-
-        var keyInput = new EditText(this) { Text = "E", TextSize = 13 };
-        keyInput.SetTextColor(LauncherTheme.Foreground);
-        keyInput.Background = LauncherTheme.CreateBox(LauncherTheme.ControlMid, 3);
-        view.AddView(keyInput);
-
-        builder.SetView(view);
-        builder.SetPositiveButton("Add", (_, _) =>
-        {
-            var btnText = string.IsNullOrWhiteSpace(nameInput.Text) ? "BTN" : nameInput.Text.Trim();
-            var btnKey = string.IsNullOrWhiteSpace(keyInput.Text) ? btnText : keyInput.Text.Trim();
-            var id = $"custom_{Guid.NewGuid().ToString()[..6]}";
-
-            var newBtn = new MobileButtonConfig
-            {
-                Id = id,
-                Label = btnText,
-                Key = btnKey,
-                Size = 52f,
-                X = 400f,
-                Y = 300f,
-                IsCustom = true
-            };
-
-            onAdded(newBtn);
-            Toast.MakeText(this, $"Button \"{btnText}\" added!", ToastLength.Short)?.Show();
-        });
-        builder.SetNegativeButton("Cancel", (IDialogInterfaceOnClickListener?)null);
-        builder.Show();
     }
 
     private async Task StartConnectingAsync(string address)
@@ -3786,9 +3133,8 @@ public sealed class LauncherActivity : Activity
         var prefs = GetSharedPreferences("ss14_mobile_config", FileCreationMode.Private);
         if (prefs != null)
         {
-            var o = prefs.GetFloat("mobile_opacity", 0.85f);
-            intent.PutExtra("cvar_build_mobile.controls_opacity", o.ToString("F2", System.Globalization.CultureInfo.InvariantCulture));
-            // display.uiScale is derived from display_resolution in MainActivity.
+            var opacity = OpacityPercent(prefs) / 100f;
+            intent.PutExtra("cvar_build_mobile.controls_opacity", opacity.ToString("F2", CultureInfo.InvariantCulture));
             var dispRes = prefs.GetString("display_resolution", "native") ?? "native";
             intent.PutExtra("display_resolution", dispRes);
             intent.PutExtra("cvar_build_mobile.controls_positions", BuildPadLayout(prefs));

@@ -54,9 +54,13 @@ public static class EngineStore
 
     public static string GetEngineDir(string version) => Path.Combine(AppStorage.EngineCacheDir, version);
 
-    public static bool TryGetInstalled(string? version, out string engineDir)
+    public static bool TryGetInstalled(string? version, out string engineDir) =>
+        TryGetInstalled(version, out engineDir, out _);
+
+    private static bool TryGetInstalled(string? version, out string engineDir, out string installedSha)
     {
         engineDir = string.Empty;
+        installedSha = string.Empty;
         try
         {
             var clean = NormalizeVersion(version);
@@ -64,7 +68,7 @@ public static class EngineStore
                 return false;
 
             var dir = GetEngineDir(clean);
-            if (!IsInstalledDir(dir, clean))
+            if (!IsInstalledDir(dir, clean, out installedSha))
                 return false;
 
             engineDir = dir;
@@ -123,16 +127,20 @@ public static class EngineStore
         await Gate.WaitAsync(cancel).ConfigureAwait(false);
         try
         {
-            if (TryGetInstalled(version, out var installed))
-            {
-                Log($"Engine {version} already installed: {installed}");
-                progress?.Invoke(100, $"Engine {version} ready");
-                return installed;
-            }
-
             CleanupTemp();
             progress?.Invoke(-1, $"Checking engine {version}...");
-            var manifest = await FetchManifestAsync(cancel).ConfigureAwait(false);
+            EngineManifest manifest;
+            try
+            {
+                manifest = await FetchManifestAsync(cancel).ConfigureAwait(false);
+            }
+            catch (Exception) when (!cancel.IsCancellationRequested && TryGetInstalled(version, out var offlineDir))
+            {
+                // Offline or CDN unreachable: keep playing with an already verified local install.
+                Log($"Engine manifest unavailable; using installed engine {version}: {offlineDir}");
+                progress?.Invoke(100, $"Engine {version} ready");
+                return offlineDir;
+            }
 
             if (!manifest.TryGet(version, out var entry))
             {
@@ -147,6 +155,15 @@ public static class EngineStore
                 throw new EngineException($"Engine {version} has an invalid manifest entry. Update the launcher and try again.");
             }
 
+            if (TryGetInstalled(version, out var installed, out var installedSha) &&
+                string.Equals(installedSha, entry.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                Log($"Engine {version} already installed and matches manifest SHA-256: {installed}");
+                progress?.Invoke(100, $"Engine {version} ready");
+                return installed;
+            }
+
+            Log($"Engine {version} is not installed or bundle changed; installing manifest SHA-256 {entry.Sha256}");
             var engineDir = await InstallAsync(entry, progress, cancel).ConfigureAwait(false);
             progress?.Invoke(100, $"Engine {version} ready");
             return engineDir;
@@ -365,15 +382,28 @@ public static class EngineStore
                 $"{entry.Version}\n{actualSha}\n",
                 cancel).ConfigureAwait(false);
 
-            if (TryGetInstalled(entry.Version, out var existing))
+            // Swap under Gate; keep the previous copy until the new one is in place so an
+            // interrupted update never leaves an empty engine folder behind.
+            var backupDir = Path.Combine(tempRoot, $"{entry.Version}-{id}.old");
+            var movedOld = false;
+            try
             {
-                Log($"Engine {entry.Version} was installed concurrently; using existing: {existing}");
-                return existing;
+                if (Directory.Exists(finalDir))
+                {
+                    Directory.Move(finalDir, backupDir);
+                    movedOld = true;
+                }
+                Directory.Move(tempDir, finalDir);
+                if (movedOld)
+                    TryDeleteDir(backupDir);
+            }
+            catch
+            {
+                if (movedOld && !Directory.Exists(finalDir) && Directory.Exists(backupDir))
+                    Directory.Move(backupDir, finalDir);
+                throw;
             }
 
-            if (Directory.Exists(finalDir))
-                Directory.Delete(finalDir, true);
-            Directory.Move(tempDir, finalDir);
             Log($"Engine {entry.Version} installed: {finalDir}");
             return finalDir;
         }
@@ -397,8 +427,9 @@ public static class EngineStore
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    private static bool IsInstalledDir(string dir, string version)
+    private static bool IsInstalledDir(string dir, string version, out string installedSha)
     {
+        installedSha = string.Empty;
         var markerPath = Path.Combine(dir, InstalledMarker);
         if (!File.Exists(markerPath))
             return false;
@@ -415,7 +446,11 @@ public static class EngineStore
             var marker = File.ReadAllText(markerPath);
             var newline = marker.IndexOf('\n');
             var markerVersion = (newline >= 0 ? marker[..newline] : marker).Trim();
-            return string.Equals(markerVersion, version, StringComparison.Ordinal);
+            if (!string.Equals(markerVersion, version, StringComparison.Ordinal) || newline < 0)
+                return false;
+
+            installedSha = marker[(newline + 1)..].Trim();
+            return installedSha.Length == 64;
         }
         catch
         {

@@ -47,8 +47,10 @@ android/native/<abi>/*.so        результат build-native-libs.sh (gitign
 
 - `EngineBundle.csproj` собирает ссылки на `Robust.Client` и `Robust.Shared` с `TargetOS=Android` и
   `UseSystemSqlite=True`, чтобы в выход попали все managed-зависимости;
-- в архив попадают все `*.dll`, кроме самого `EngineBundle.dll` и ненужного на Android
-  `TerraFX.Interop.Windows.dll`, плюс `resources.zip` из `Resources/` движка;
+- в архив попадают все `*.dll`, кроме служебного `EngineBundle.dll`, плюс `resources.zip` из `Resources/` движка.
+  `TerraFX.Interop.Windows.dll` оставлен специально: поля `Clyde` и `GLContextAngle` имеют типы из него (`HWND`),
+  и Mono на Android загружает их при JIT, даже если ветка Windows никогда не исполняется (без этого DLL игра
+  падала на старте с `TypeLoadException: Could not load type of field Clyde+GLContextAngle:_factory`);
 - в zip только managed-сборки и ресурсы; нативные `.so` остаются в APK;
 - `android/scripts/upload-engine.sh` формирует `android/engine/dist/manifest.json` (`{"engines":{"300.0.0":{"url","sha256","size"}}}`) и заливает бандлы в `/var/www/android/engine/<версия>/engine-arm64.zip`.
 
@@ -89,10 +91,10 @@ adb shell am start -n ru.ministation.client/crc640001e7ab1265b90d.LauncherActivi
 |---|---|
 | Сборка движка 300.0.0 под Android (TargetOS=Android) | работает, 0 ошибок |
 | Сборка бандлов движка 300.0.0 и 299.3.0 и загрузка на CDN | работает, sha256 на CDN совпадает с локальным |
-| Сборка APK 1.2.0 без движка (34 МБ, подпись v1/v2/v3) | работает, 0 ошибок |
+| Сборка APK 1.3.0 без движка (34 МБ, подпись v1/v2/v3) | работает, 0 ошибок |
 | Загрузка контента по манифесту и дельта-обновления | работает, при смене билда качаются только изменения |
 | Движок 300.0.0 под Linux/Xvfb: контент, лайтмап, вход на сервер до Gameplay | работает (с тестовой правкой ES sRGB под Xvfb) |
-| Загрузка движка лаунчером и его подмена на устройстве | на реальном Android не проверялась |
+| Загрузка движка лаунчером и его подмена на устройстве | проверена на эмуляторе Android 13 (x86_64): скачивание с CDN, сверка SHA-256, замена пакета при смене SHA-256 в манифесте и загрузка из `MainActivity` |
 | Звук (OpenAL Soft) | инициализируется, на устройстве не слушали |
 
 ## Ограничения

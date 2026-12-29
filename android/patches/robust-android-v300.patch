@@ -506,6 +506,75 @@ index 7225f46..a31d890 100644
 +        }
      }
  }
+diff --git a/Robust.Client.IntegrationTests/UserInterface/UserInterfaceManagerTest.cs b/Robust.Client.IntegrationTests/UserInterface/UserInterfaceManagerTest.cs
+index a96d301..9233fb0 100644
+--- a/Robust.Client.IntegrationTests/UserInterface/UserInterfaceManagerTest.cs
++++ b/Robust.Client.IntegrationTests/UserInterface/UserInterfaceManagerTest.cs
+@@ -1,6 +1,7 @@
+-﻿using System.Diagnostics.CodeAnalysis;
++using System.Diagnostics.CodeAnalysis;
+ using System.Numerics;
+ using NUnit.Framework;
++using Robust.Client.Input;
+ using Robust.Client.UserInterface;
+ using Robust.Client.UserInterface.Controls;
+ using Robust.Client.UserInterface.CustomControls;
+@@ -407,6 +408,55 @@ namespace Robust.UnitTesting.Client.UserInterface
+             window.Orphan();
+         }
+ 
++        [Test]
++        public void TestTouchCaptureAndScroll()
++        {
++            void Touch(TouchFingerAction action, int x, int y, long finger = 1)
++            {
++                var point = new ScreenCoordinates(x, y, WindowId.Main);
++                Assert.That(_userInterfaceManager.TouchFinger(new TouchFingerEventArgs(action, finger, point), true));
++            }
++
++            var root = _userInterfaceManager.RootControl;
++            root.Arrange(new UIBox2(0, 0, 200, 200));
++            var window = new TestWindow { SetSize = new Vector2(40), MouseFilter = Control.MouseFilterMode.Stop };
++            window.Open();
++            window.Arrange(new UIBox2(20, 20, 60, 60));
++            Touch(TouchFingerAction.Down, 30, 30);
++            Touch(TouchFingerAction.Motion, 90, 90);
++            Touch(TouchFingerAction.Down, 50, 20, 2);
++            Touch(TouchFingerAction.Up, 100, 95);
++            Assert.That(window.Position, Is.EqualTo(new Vector2(90, 85)));
++            Assert.That(_userInterfaceManager.ControlFocused, Is.Null);
++
++            // A child panel with MouseFilter.Stop on the title bar must still drag the window.
++            var headerPanel = new PanelContainer { MouseFilter = Control.MouseFilterMode.Stop };
++            window.AddChild(headerPanel);
++            window.Arrange(new UIBox2(90, 85, 130, 125));
++            Touch(TouchFingerAction.Down, 100, 92);
++            Touch(TouchFingerAction.Motion, 120, 112);
++            Touch(TouchFingerAction.Up, 120, 112);
++            Assert.That(window.Position, Is.EqualTo(new Vector2(110, 105)));
++            window.Orphan();
++
++            var button = new TextureButton { MinSize = new Vector2(80, 200), Mode = BaseButton.ActionMode.Press };
++            var presses = 0;
++            button.OnPressed += _ => presses++;
++            var scroll = new ScrollContainer { HScrollEnabled = false, Children = { button } };
++            root.AddChild(scroll);
++            scroll.Arrange(new UIBox2(0, 0, 100, 80));
++            Touch(TouchFingerAction.Down, 20, 60);
++            Touch(TouchFingerAction.Up, 20, 10);
++            Assert.That(scroll.VScroll, Is.EqualTo(50));
++            Assert.That(presses, Is.Zero);
++            Touch(TouchFingerAction.Down, 20, 10);
++            Touch(TouchFingerAction.Cancel, 20, 10);
++            Touch(TouchFingerAction.Down, 20, 10);
++            Touch(TouchFingerAction.Up, 22, 12);
++            Assert.That(presses, Is.EqualTo(1));
++            scroll.Orphan();
++        }
++
+         private static GUIBoundKeyEventArgs CreateGuiEvent(
+             BoundKeyState state,
+             Vector2 globalPosition,
 diff --git a/Robust.Client/CommandLineArgs.cs b/Robust.Client/CommandLineArgs.cs
 index 8c6640c..c7e37dd 100644
 --- a/Robust.Client/CommandLineArgs.cs
@@ -671,260 +740,133 @@ index 5e94723..6fa6021 100644
  
          public static void StartLibrary(string[] args, GameControllerOptions options)
 diff --git a/Robust.Client/GameController/GameController.Input.cs b/Robust.Client/GameController/GameController.Input.cs
-index a6bc6a0..3a38dc3 100644
+index a6bc6a0..bf64409 100644
 --- a/Robust.Client/GameController/GameController.Input.cs
 +++ b/Robust.Client/GameController/GameController.Input.cs
-@@ -1,4 +1,9 @@
+@@ -1,4 +1,7 @@
 +using System;
 +using System.Numerics;
  using Robust.Client.Input;
-+using Robust.Client.UserInterface.CustomControls;
-+using Robust.Shared.Map;
 +using Robust.Shared.Timing;
  
  namespace Robust.Client
  {
-@@ -49,5 +54,243 @@ namespace Robust.Client
+@@ -49,5 +52,118 @@ namespace Robust.Client
                  return;
              }
          }
 +
-+        // The finger that currently drives the synthetic mouse, if any.
++        // Only the world and inventory need the full set of mouse bindings.
 +        private long? _touchMouseFinger;
-+
-+        // The finger that is clicking a UI control, if any.
-+        private long? _touchUiFinger;
-+
-+        // A finger held still this long turns into a right click, which opens the
-+        // verb menu ("взять в руку", "осмотреть") on an item in a storage window.
-+        private const float TouchLongPressSeconds = 0.45f;
-+
-+        // A tap wobbles. Under this distance the finger is still a click, not a drag:
-+        // content starts dragging once the mouse moves 12 px, and a drag released
-+        // over the same item just puts it back instead of taking it into the hand.
-+        private const float TouchTapSlop = 16f;
-+
-+        private long? _touchLongPressFinger;
-+        private float _touchLongPressTime;
++        private Vector2 _touchMousePosition;
++        private TimeSpan _touchStarted;
 +        private bool _touchLongPressFired;
 +        private bool _touchPressed;
-+        private Vector2 _touchMousePosition;
++        private const double TouchLongPressSeconds = 0.45;
 +
-+        // Synthetic mouse press injected by touch. A tap or long press may be
-+        // pressed and released inside one frame, but game systems read the mouse
-+        // state on the next simulation tick; the release waits for one tick then.
-+        private bool _touchInjectedHeld;
-+        private bool _touchInjectedReleasePending;
-+        private Mouse.Button _touchInjectedButton;
-+        private Vector2 _touchInjectedPosition;
-+        private GameTick _touchInjectedPressTick;
-+        private TimeSpan _touchInjectedPressReal;
-+        private const double TouchMouseReleaseFallbackSeconds = 0.5;
++        // Game systems sample Use on the next simulation tick, not inside the tap.
++        private bool _touchReleasePending;
++        private Mouse.Button _touchButton;
++        private GameTick _touchPressTick;
++        private TimeSpan _touchPressReal;
 +
 +        public void TouchFinger(TouchFingerEventArgs touchEvent)
 +        {
-+            if (_userInterfaceManager.TouchFinger(touchEvent))
++            if (touchEvent.Action == TouchFingerAction.Down && _touchReleasePending)
++                ReleaseTouchMouse();
++
++            var android = OperatingSystem.IsAndroid();
++            if (_userInterfaceManager.TouchFinger(touchEvent, android && _touchMouseFinger == null) || !android)
 +                return;
 +
-+            // The pad did not claim this finger, so it is a normal click on the UI or
-+            // the world. SDL's touch-to-mouse emulation is off on Android (see
-+            // Sdl3WindowingImpl.InitSdl3), otherwise every tap would fire twice.
-+            if (!OperatingSystem.IsAndroid())
-+                return;
-+
-+            switch (touchEvent.Action)
++            var position = touchEvent.Coordinates.Position;
++            if (touchEvent.Action == TouchFingerAction.Down)
 +            {
-+                case TouchFingerAction.Down when _touchUiFinger == null && _touchMouseFinger == null:
-+                    // Taps inside a content window must be real mouse presses: the
-+                    // window's controls act on mouse key bindings (storage drags
-+                    // listen to MoveStoredItem), and a bare UIClick never reaches them.
-+                    if (TouchHitsWindow(touchEvent.Coordinates))
-+                    {
-+                        StartTouchMouse(touchEvent.FingerId, touchEvent.Coordinates.Position, longPress: true);
-+                        break;
-+                    }
-+
-+                    // A UI click goes straight to the control under the finger. Sending
-+                    // it through the key bindings aims at the focused control, which on
-+                    // touch is stale, so the button never fires.
-+                    if (_userInterfaceManager.InjectTouchClick(touchEvent.Coordinates, true))
-+                    {
-+                        _touchUiFinger = touchEvent.FingerId;
-+                        break;
-+                    }
-+
-+                    // World taps get the same long press as windows: holding still
-+                    // opens the world context menu at the finger, moving turns it
-+                    // into a drag.
-+                    StartTouchMouse(touchEvent.FingerId, touchEvent.Coordinates.Position, longPress: true);
-+                    break;
-+
-+                case TouchFingerAction.Motion when _touchUiFinger == touchEvent.FingerId:
-+                    _userInterfaceManager.InjectTouchMove(touchEvent.Coordinates);
-+                    break;
-+
-+                case TouchFingerAction.Motion when _touchMouseFinger == touchEvent.FingerId:
-+                    if (_touchLongPressFired)
-+                        break;
-+
-+                    var position = touchEvent.Coordinates.Position;
-+                    if (!_touchPressed &&
-+                        (position - _touchMousePosition).LengthSquared() <= TouchTapSlop * TouchTapSlop)
-+                    {
-+                        // Still a tap: swallow the jitter so content does not start a drag.
-+                        break;
-+                    }
-+
-+                    if (!_touchPressed)
-+                    {
-+                        // The press is injected only when the gesture turns into a drag,
-+                        // so a tap stays a clean click on release and a long press does
-+                        // not hold the item while the verb menu opens.
-+                        _touchPressed = true;
-+                        _touchLongPressFinger = null;
-+                        InjectTouchMouseDown(_touchMousePosition, Mouse.Button.Left);
-+                    }
-+
-+                    _touchMousePosition = position;
-+
-+                    // Dragging: moving items between slots only works when the
-+                    // cursor follows the finger, like a mouse drag on PC.
-+                    _clyde.InjectMouseMoveTo(position);
-+                    break;
-+
-+                case TouchFingerAction.Up or TouchFingerAction.Cancel when _touchUiFinger == touchEvent.FingerId:
-+                    _touchUiFinger = null;
-+                    _userInterfaceManager.InjectTouchClick(touchEvent.Coordinates, false);
-+                    break;
-+
-+                case TouchFingerAction.Up when _touchMouseFinger == touchEvent.FingerId:
-+                    _touchMouseFinger = null;
-+                    _touchLongPressFinger = null;
-+
-+                    if (_touchPressed)
-+                    {
-+                        _touchPressed = false;
-+                        RequestTouchMouseUp();
-+                    }
-+                    else if (!_touchLongPressFired)
-+                    {
-+                        // A tap is one click: press and release at the same spot.
-+                        InjectTouchMouseDown(_touchMousePosition, Mouse.Button.Left);
-+                        RequestTouchMouseUp();
-+                    }
-+                    break;
-+
-+                case TouchFingerAction.Cancel when _touchMouseFinger == touchEvent.FingerId:
-+                    _touchMouseFinger = null;
-+                    _touchLongPressFinger = null;
-+
-+                    if (_touchPressed)
-+                    {
-+                        _touchPressed = false;
-+                        RequestTouchMouseUp();
-+                    }
-+                    break;
++                _touchMouseFinger = touchEvent.FingerId;
++                _touchMousePosition = position;
++                _touchStarted = _gameTiming.RealTime;
++                _touchLongPressFired = false;
++                return;
 +            }
++
++            if (_touchMouseFinger != touchEvent.FingerId)
++                return;
++
++            if (touchEvent.Action == TouchFingerAction.Motion)
++            {
++                if (_touchLongPressFired)
++                    return;
++
++                if (!_touchPressed)
++                {
++                    var slop = 8f * _userInterfaceManager.RootControl.UIScale;
++                    if (Vector2.DistanceSquared(position, _touchMousePosition) <= slop * slop)
++                        return;
++
++                    // Press at the original slot, then drag to the current position.
++                    InjectTouchMouseDown(Mouse.Button.Left);
++                }
++
++                _touchMousePosition = position;
++                _clyde.InjectMouseMoveTo(position);
++                return;
++            }
++
++            _touchMouseFinger = null;
++            if (touchEvent.Action == TouchFingerAction.Cancel)
++            {
++                if (_touchPressed)
++                    ReleaseTouchMouse();
++                return;
++            }
++
++            if (_touchLongPressFired)
++                return;
++
++            if (!_touchPressed)
++                InjectTouchMouseDown(Mouse.Button.Left);
++            else
++                _touchMousePosition = position;
++            RequestTouchMouseUp();
 +        }
 +
-+        private void InjectTouchMouseDown(Vector2 position, Mouse.Button button)
++        private void InjectTouchMouseDown(Mouse.Button button)
 +        {
-+            // Flush an older pending release first so the queue keeps press/release order.
-+            if (_touchInjectedReleasePending)
-+            {
-+                _touchInjectedReleasePending = false;
-+                _clyde.InjectMouseClick(_touchInjectedPosition, false, _touchInjectedButton);
-+            }
++            _touchPressed = true;
++            _touchButton = button;
++            _touchPressTick = _gameTiming.CurTick;
++            _touchPressReal = _gameTiming.RealTime;
++            _clyde.InjectMouseClick(_touchMousePosition, true, button);
++        }
 +
-+            _touchInjectedHeld = true;
-+            _touchInjectedReleasePending = false;
-+            _touchInjectedButton = button;
-+            _touchInjectedPosition = position;
-+            _touchInjectedPressTick = _gameTiming.CurTick;
-+            _touchInjectedPressReal = _gameTiming.RealTime;
-+            _clyde.InjectMouseClick(position, true, button);
++        private void ReleaseTouchMouse()
++        {
++            _touchPressed = false;
++            _touchReleasePending = false;
++            _clyde.InjectMouseClick(_touchMousePosition, false, _touchButton);
 +        }
 +
 +        private void RequestTouchMouseUp()
 +        {
-+            if (!_touchInjectedHeld)
-+                return;
-+
-+            _touchInjectedHeld = false;
-+            if (_gameTiming.CurTick == _touchInjectedPressTick &&
-+                (_gameTiming.RealTime - _touchInjectedPressReal).TotalSeconds < TouchMouseReleaseFallbackSeconds)
-+            {
-+                _touchInjectedReleasePending = true;
-+                return;
-+            }
-+
-+            _touchInjectedReleasePending = false;
-+            _clyde.InjectMouseClick(_touchInjectedPosition, false, _touchInjectedButton);
++            // A paused simulation must not keep the button held indefinitely.
++            _touchReleasePending = _gameTiming.CurTick == _touchPressTick &&
++                                   (_gameTiming.RealTime - _touchPressReal).TotalSeconds < 0.5;
++            if (!_touchReleasePending)
++                ReleaseTouchMouse();
 +        }
 +
-+        private void FlushPendingTouchMouseRelease()
++        private void UpdateTouchLongPress()
 +        {
-+            if (!_touchInjectedReleasePending)
++            if (_touchReleasePending)
++                RequestTouchMouseUp();
++
++            if (_touchMouseFinger == null || _touchPressed || _touchLongPressFired ||
++                (_gameTiming.RealTime - _touchStarted).TotalSeconds < TouchLongPressSeconds)
 +                return;
 +
-+            if (_gameTiming.CurTick == _touchInjectedPressTick &&
-+                (_gameTiming.RealTime - _touchInjectedPressReal).TotalSeconds < TouchMouseReleaseFallbackSeconds)
-+                return;
-+
-+            _touchInjectedReleasePending = false;
-+            _clyde.InjectMouseClick(_touchInjectedPosition, false, _touchInjectedButton);
-+        }
-+
-+        private void StartTouchMouse(long fingerId, Vector2 position, bool longPress)
-+        {
-+            _touchMouseFinger = fingerId;
-+            _touchMousePosition = position;
-+            _touchPressed = false;
-+            _touchLongPressFinger = longPress ? fingerId : null;
-+            _touchLongPressTime = 0f;
-+            _touchLongPressFired = false;
-+        }
-+
-+        private void UpdateTouchLongPress(float deltaSeconds)
-+        {
-+            FlushPendingTouchMouseRelease();
-+
-+            if (_touchLongPressFinger == null ||
-+                _touchMouseFinger != _touchLongPressFinger ||
-+                _touchPressed)
-+            {
-+                return;
-+            }
-+
-+            _touchLongPressTime += deltaSeconds;
-+            if (_touchLongPressTime < TouchLongPressSeconds)
-+                return;
-+
-+            _touchLongPressFinger = null;
 +            _touchLongPressFired = true;
-+
-+            // No left press was injected yet, so this right click only opens the
-+            // menu (or heavy-attacks in combat mode, where the menu is suppressed).
-+            InjectTouchMouseDown(_touchMousePosition, Mouse.Button.Right);
++            InjectTouchMouseDown(Mouse.Button.Right);
 +            RequestTouchMouseUp();
-+        }
-+
-+        private bool TouchHitsWindow(ScreenCoordinates coordinates)
-+        {
-+            // WindowRoot only holds the floating windows. With control.static_storage_ui
-+            // (the default) the storage window is added to the hotbar widget instead, so
-+            // looking for WindowRoot alone missed the backpack: a tap became a bare
-+            // UIClick on the item grid, which content ignores, and the long press never
-+            // armed. BaseWindow is the engine class every content window derives from,
-+            // so matching it catches the bag regardless of where it is parented.
-+            var control = _userInterfaceManager.MouseGetControl(coordinates);
-+            for (; control != null; control = control.Parent)
-+            {
-+                if (control == _userInterfaceManager.WindowRoot || control is BaseWindow)
-+                    return true;
-+            }
-+
-+            return false;
 +        }
      }
  }
@@ -1176,7 +1118,7 @@ index de20f0e..b918ded 100644
  
              CleanupGameThread();
 diff --git a/Robust.Client/GameController/GameController.cs b/Robust.Client/GameController/GameController.cs
-index 59718f5..077e70c 100644
+index 59718f5..7e85ab2 100644
 --- a/Robust.Client/GameController/GameController.cs
 +++ b/Robust.Client/GameController/GameController.cs
 @@ -279,7 +279,14 @@ namespace Robust.Client
@@ -1315,19 +1257,33 @@ index 59718f5..077e70c 100644
          internal bool StartupSystemSplash(
              GameControllerOptions options,
              Func<ILogHandler>? logHandlerFactory,
-@@ -499,6 +588,7 @@ namespace Robust.Client
+@@ -499,6 +588,21 @@ namespace Robust.Client
              _clyde.KeyUp += KeyUp;
              _clyde.KeyDown += KeyDown;
              _clyde.MouseWheel += MouseWheel;
 +            _clyde.TouchFinger += TouchFinger;
++            if (OperatingSystem.IsAndroid())
++            {
++                _clyde.OnWindowFocused += args =>
++                {
++                    if (args.Focused || args.Window != _clyde.MainWindow)
++                        return;
++
++                    // Clyde has already released bound keys, but SDL may omit the finger-up.
++                    _touchMouseFinger = null;
++                    _touchPressed = false;
++                    _touchReleasePending = false;
++                    _userInterfaceManager.CancelTouches();
++                };
++            }
              _clyde.CloseWindow += args =>
              {
                  if (args.Window == _clyde.MainWindow)
-@@ -675,6 +765,8 @@ namespace Robust.Client
+@@ -675,6 +779,8 @@ namespace Robust.Client
                  _clyde.FrameProcess(frameEventArgs);
              }
  
-+            UpdateTouchLongPress(frameEventArgs.DeltaSeconds);
++            UpdateTouchLongPress();
 +
              using (_prof.Group("Content Pre Engine"))
              {
@@ -1655,7 +1611,7 @@ index c3ca7a2..dd1e34d 100644
  
      /// <summary>
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.Events.cs b/Robust.Client/Graphics/Clyde/Clyde.Events.cs
-index 029d12c..1b51286 100644
+index 029d12c..a54aa76 100644
 --- a/Robust.Client/Graphics/Clyde/Clyde.Events.cs
 +++ b/Robust.Client/Graphics/Clyde/Clyde.Events.cs
 @@ -1,14 +1,17 @@
@@ -1687,7 +1643,7 @@ index 029d12c..1b51286 100644
              }
          }
  
-@@ -148,6 +154,63 @@ namespace Robust.Client.Graphics.Clyde
+@@ -148,6 +154,66 @@ namespace Robust.Client.Graphics.Clyde
              _eventDispatchQueue.Enqueue(new DEventTextEditing(ev));
          }
  
@@ -1722,7 +1678,10 @@ index 029d12c..1b51286 100644
 +            var delta = position - window.LastMousePos;
 +            window.LastMousePos = position;
 +            _currentHoveredWindow = window;
-+            SendMouseMove(new MouseMoveEventArgs(delta, new ScreenCoordinates(position, window.Id)));
++            // Synthetic events already run on the game thread. Queueing them behind the
++            // next finger motion would make KeyDown read that later position.
++            if (delta != Vector2.Zero)
++                MouseMove?.Invoke(new MouseMoveEventArgs(delta, new ScreenCoordinates(position, window.Id)));
 +        }
 +
 +        /// <summary>
@@ -1743,15 +1702,15 @@ index 029d12c..1b51286 100644
 +                false, false, false, false, false, 0, 0, false);
 +
 +            if (down)
-+                SendKeyDown(ev);
++                KeyDown?.Invoke(ev);
 +            else
-+                SendKeyUp(ev);
++                KeyUp?.Invoke(ev);
 +        }
 +
          private void SendMouseMove(MouseMoveEventArgs ev)
          {
              _eventDispatchQueue.Enqueue(new DEventMouseMove(ev));
-@@ -163,9 +226,16 @@ namespace Robust.Client.Graphics.Clyde
+@@ -163,9 +229,16 @@ namespace Robust.Client.Graphics.Clyde
              _eventDispatchQueue.Enqueue(new DEventInputModeChanged());
          }
  
@@ -2507,10 +2466,10 @@ index b86a9fa..dc6d451 100644
      }
 diff --git a/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
 new file mode 100644
-index 0000000..ce72263
+index 0000000..ee6fc16
 --- /dev/null
 +++ b/Robust.Client/Graphics/Clyde/Clyde.MobileLighting.cs
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,990 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Numerics;
@@ -2617,7 +2576,7 @@ index 0000000..ce72263
 +                AddMobileLightmapLight(ref lightData, occlude && lightData.Light.CastShadows);
 +            }
 +
-+            if (occlude)
++            if (occlude && count > 0)
 +                BleedMobileLightmap(cells);
 +
 +            var changed = FillMobileLightmapPixels();
@@ -2773,7 +2732,6 @@ index 0000000..ce72263
 +        private Rgba32[] _mobileLightmapPixels = Array.Empty<Rgba32>();
 +        private int[] _mobileLightmapSeen = Array.Empty<int>();
 +        private bool[] _mobileLightmapSolid = Array.Empty<bool>();
-+        private float[] _mobileLightmapBleed = Array.Empty<float>();
 +        private bool[] _mobileLightmapWallResolved = Array.Empty<bool>();
 +        // Flood fill queue of (x, y) pairs, so cells never need a division to find their column.
 +        private int[] _mobileLightmapQueue = Array.Empty<int>();
@@ -2830,7 +2788,6 @@ index 0000000..ce72263
 +            _mobileLightmapSeen = new int[cells];
 +            _mobileLightmapSolid = new bool[cells];
 +            _mobileLightmapQueue = new int[cells * 2];
-+            _mobileLightmapBleed = new float[cells * 3];
 +            _mobileLightmapWallResolved = new bool[cells];
 +            _mobileLightmapStamp = 0;
 +        }
@@ -2871,10 +2828,12 @@ index 0000000..ce72263
 +            var height = _mobileLightmapHeight;
 +            var accum = _mobileLightmapAccum;
 +            var solid = _mobileLightmapSolid;
-+            var bleed = _mobileLightmapBleed;
 +            var resolved = _mobileLightmapWallResolved;
 +            var seen = _mobileLightmapSeen;
 +            var queue = _mobileLightmapQueue;
++            // The light queue holds two ints per cell, so its upper half can stage dark walls.
++            var unresolved = queue.AsSpan(cells, cells);
++            var unresolvedCount = 0;
 +
 +            _mobileLightmapStamp++;
 +            if (_mobileLightmapStamp == int.MaxValue)
@@ -2888,8 +2847,7 @@ index 0000000..ce72263
 +            var tail = 0;
 +            var capacity = queue.Length;
 +
-+            // First pass: every wall cell takes 0.55 of its brightest open neighbour. A cell
-+            // with visible open light is final: it is already at the wall bleed brightness.
++            // Read only floors and write only walls, so the first pass is safe in place.
 +            for (var y = 0; y < height; y++)
 +            {
 +                var minY = Math.Max(0, y - 1);
@@ -2927,12 +2885,14 @@ index 0000000..ce72263
 +                        }
 +                    }
 +
-+                    bleed[own] = red * MobileLightmapWallBleed;
-+                    bleed[own + 1] = green * MobileLightmapWallBleed;
-+                    bleed[own + 2] = blue * MobileLightmapWallBleed;
-+                    resolved[index] = bleed[own] > MobileLightmapWallBleedCutoff ||
-+                                      bleed[own + 1] > MobileLightmapWallBleedCutoff ||
-+                                      bleed[own + 2] > MobileLightmapWallBleedCutoff;
++                    accum[own] = red * MobileLightmapWallBleed;
++                    accum[own + 1] = green * MobileLightmapWallBleed;
++                    accum[own + 2] = blue * MobileLightmapWallBleed;
++                    resolved[index] = accum[own] > MobileLightmapWallBleedCutoff ||
++                                      accum[own + 1] > MobileLightmapWallBleedCutoff ||
++                                      accum[own + 2] > MobileLightmapWallBleedCutoff;
++                    if (!resolved[index])
++                        unresolved[unresolvedCount++] = index;
 +                }
 +            }
 +
@@ -2941,11 +2901,8 @@ index 0000000..ce72263
 +            // next to them at 0.55, then relaxed wall to wall with the same decay until no cell
 +            // gets brighter. Only those cells are visited, so ordinary one tile walls pay just
 +            // one grid scan. Open cells are never written, so this cannot leak into the floor.
-+            for (var index = 0; index < cells; index++)
++            foreach (var index in unresolved[..unresolvedCount])
 +            {
-+                if (!solid[index] || resolved[index])
-+                    continue;
-+
 +                var y = index / width;
 +                var x = index - y * width;
 +                var minY = Math.Max(0, y - 1);
@@ -2966,12 +2923,12 @@ index 0000000..ce72263
 +                            continue;
 +
 +                        var baseIndex = neighbour * 3;
-+                        if (bleed[baseIndex] > red)
-+                            red = bleed[baseIndex];
-+                        if (bleed[baseIndex + 1] > green)
-+                            green = bleed[baseIndex + 1];
-+                        if (bleed[baseIndex + 2] > blue)
-+                            blue = bleed[baseIndex + 2];
++                        if (accum[baseIndex] > red)
++                            red = accum[baseIndex];
++                        if (accum[baseIndex + 1] > green)
++                            green = accum[baseIndex + 1];
++                        if (accum[baseIndex + 2] > blue)
++                            blue = accum[baseIndex + 2];
 +                    }
 +                }
 +
@@ -2985,13 +2942,11 @@ index 0000000..ce72263
 +                }
 +
 +                var own = index * 3;
-+                bleed[own] = red;
-+                bleed[own + 1] = green;
-+                bleed[own + 2] = blue;
++                accum[own] = red;
++                accum[own + 1] = green;
++                accum[own + 2] = blue;
 +                seen[index] = stamp;
 +                queue[tail++] = index;
-+                if (tail == capacity)
-+                    tail = 0;
 +            }
 +
 +            while (head != tail)
@@ -3003,9 +2958,9 @@ index 0000000..ce72263
 +                seen[index] = 0;
 +
 +                var own = index * 3;
-+                var red = bleed[own] * MobileLightmapWallBleed;
-+                var green = bleed[own + 1] * MobileLightmapWallBleed;
-+                var blue = bleed[own + 2] * MobileLightmapWallBleed;
++                var red = accum[own] * MobileLightmapWallBleed;
++                var green = accum[own + 1] * MobileLightmapWallBleed;
++                var blue = accum[own + 2] * MobileLightmapWallBleed;
 +                if (red <= MobileLightmapWallBleedCutoff && green <= MobileLightmapWallBleedCutoff &&
 +                    blue <= MobileLightmapWallBleedCutoff)
 +                {
@@ -3029,18 +2984,18 @@ index 0000000..ce72263
 +                            continue;
 +
 +                        var baseIndex = neighbour * 3;
-+                        if (bleed[baseIndex] >= red && bleed[baseIndex + 1] >= green &&
-+                            bleed[baseIndex + 2] >= blue)
++                        if (accum[baseIndex] >= red && accum[baseIndex + 1] >= green &&
++                            accum[baseIndex + 2] >= blue)
 +                        {
 +                            continue;
 +                        }
 +
-+                        if (red > bleed[baseIndex])
-+                            bleed[baseIndex] = red;
-+                        if (green > bleed[baseIndex + 1])
-+                            bleed[baseIndex + 1] = green;
-+                        if (blue > bleed[baseIndex + 2])
-+                            bleed[baseIndex + 2] = blue;
++                        if (red > accum[baseIndex])
++                            accum[baseIndex] = red;
++                        if (green > accum[baseIndex + 1])
++                            accum[baseIndex + 1] = green;
++                        if (blue > accum[baseIndex + 2])
++                            accum[baseIndex + 2] = blue;
 +
 +                        if (seen[neighbour] != stamp)
 +                        {
@@ -3051,17 +3006,6 @@ index 0000000..ce72263
 +                        }
 +                    }
 +                }
-+            }
-+
-+            for (var i = 0; i < cells; i++)
-+            {
-+                if (!solid[i])
-+                    continue;
-+
-+                var baseIndex = i * 3;
-+                accum[baseIndex] = bleed[baseIndex];
-+                accum[baseIndex + 1] = bleed[baseIndex + 1];
-+                accum[baseIndex + 2] = bleed[baseIndex + 2];
 +            }
 +        }
 +
@@ -3295,7 +3239,8 @@ index 0000000..ce72263
 +        {
 +            var light = lightData.Light;
 +            var radius = light.Radius;
-+            if (radius <= 0f)
++            // The squared distance includes a unit of height, even at the light center.
++            if (radius <= 1f || light.Energy == 0f)
 +                return;
 +
 +            var invRadiusSquared = 1f / (radius * radius);
@@ -4946,6 +4891,38 @@ index 7d5d1b2..0f138aa 100644
              }
  
              _grabData = (args.RelativePixelPosition, Value);
+diff --git a/Robust.Client/UserInterface/Controls/ScrollContainer.cs b/Robust.Client/UserInterface/Controls/ScrollContainer.cs
+index 367b152..d4c7cf2 100644
+--- a/Robust.Client/UserInterface/Controls/ScrollContainer.cs
++++ b/Robust.Client/UserInterface/Controls/ScrollContainer.cs
+@@ -15,6 +15,7 @@ namespace Robust.Client.UserInterface.Controls
+         private bool? _vScrollBarHidden = null;
+         private bool? _hScrollBarHidden = null;
+ 
++        internal bool CanScroll { get; private set; }
+         private bool _vScrollVisible;
+         private bool _hScrollVisible;
+ 
+@@ -263,9 +264,11 @@ namespace Robust.Client.UserInterface.Controls
+                     sWidth -= vBarSize;
+                 }
+ 
++                CanScroll = false;
+                 if (sWidth < cWidth && _hScrollEnabled && !MathHelper.CloseTo(sWidth, cWidth, 1e-3))
+                 {
+                     _hScrollBar.Visible = _hScrollVisible = !StyleHScrollBarHidden;
++                    CanScroll = true;
+                     _hScrollBar.Page = sWidth;
+                     _hScrollBar.MaxValue = cWidth;
+                 }
+@@ -277,6 +280,7 @@ namespace Robust.Client.UserInterface.Controls
+                 if (sHeight < cHeight && _vScrollEnabled && !MathHelper.CloseTo(sHeight, cHeight, 1e-3))
+                 {
+                     _vScrollBar.Visible = _vScrollVisible = !StyleVScrollBarHidden;
++                    CanScroll = true;
+                     _vScrollBar.Page = sHeight;
+                     _vScrollBar.MaxValue = cHeight;
+                 }
 diff --git a/Robust.Client/UserInterface/Controls/SpriteView.cs b/Robust.Client/UserInterface/Controls/SpriteView.cs
 index ddf069d..e64292e 100644
 --- a/Robust.Client/UserInterface/Controls/SpriteView.cs
@@ -5041,8 +5018,172 @@ index 72d61cb..d432c59 100644
          InsertAtCursor(args.Text);
          _blink.Reset();
          EnsureCursorVisible();
+diff --git a/Robust.Client/UserInterface/CustomControls/BaseWindow.cs b/Robust.Client/UserInterface/CustomControls/BaseWindow.cs
+index 6d9d24c..1026ec9 100644
+--- a/Robust.Client/UserInterface/CustomControls/BaseWindow.cs
++++ b/Robust.Client/UserInterface/CustomControls/BaseWindow.cs
+@@ -16,11 +16,13 @@ namespace Robust.Client.UserInterface.CustomControls
+     /// </summary>
+     public abstract class BaseWindow : Control
+     {
++        private const float TouchButtonSize = 48f;
+         private DragMode CurrentDrag = DragMode.None;
+         private Vector2 DragOffsetTopLeft;
+         private Vector2 DragOffsetBottomRight;
+         private Control? _trackedParent;
+         private Vector2? _lastParentSize;
++        private Control? _touchHeader;
+ 
+         public bool Resizable { get; set; } = true;
+         public bool IsOpen => Parent != null;
+@@ -47,14 +49,99 @@ namespace Robust.Client.UserInterface.CustomControls
+         {
+             base.EnteredTree();
+             TrackParentResize();
++
++            // Both the engine and content windows expose these controls through XAML.
++            if (!OperatingSystem.IsAndroid() || NameScope?.Find("WindowHeader") is not { } header)
++                return;
++
++            if (NameScope.Find("CloseButton") is TextureButton close)
++                close.MinSize = Vector2.Max(close.MinSize, new Vector2(TouchButtonSize));
++            if (NameScope.Find("HelpButton") is TextureButton help)
++                help.MinSize = Vector2.Max(help.MinSize, new Vector2(TouchButtonSize));
++
++            if (Parent != UserInterfaceManager.WindowRoot)
++                return;
++
++            _touchHeader = header;
++            var (width, height) = UserInterfaceManager.WindowRoot.Size;
++            var overflowX = MinWidth > width || SetWidth > width || DesiredSize.X > width;
++            var overflowY = MinHeight > height || SetHeight > height || DesiredSize.Y > height;
++
++            // Wrap just the body of oversized desktop dialogs before their children enter the tree.
++            if (width > 0 && height > 0 && (overflowX || overflowY) &&
++                NameScope.Find("ContentsContainer") is { Parent: BoxContainer box } body &&
++                body == box.GetChild(box.ChildCount - 1))
++            {
++                var scroll = new ScrollContainer
++                {
++                    VerticalExpand = true,
++                    ReturnMeasure = true,
++                    HScrollEnabled = overflowX,
++                    VScrollEnabled = overflowY,
++                };
++                box.RemoveChild(body);
++                scroll.AddChild(body);
++                box.AddChild(scroll);
++            }
+         }
+ 
+         protected override void ExitedTree()
+         {
++            _touchHeader = null;
++            if (OperatingSystem.IsAndroid())
++                CurrentDrag = DragMode.None;
+             UntrackParentResize();
+             base.ExitedTree();
+         }
+ 
++        protected internal override void ControlFocusExited()
++        {
++            base.ControlFocusExited();
++            if (OperatingSystem.IsAndroid())
++                CurrentDrag = DragMode.None;
++        }
++
++        // The entire title bar moves the window, including the desktop resize border.
++        private DragMode PointerDragMode(Vector2 position)
++        {
++            if (_touchHeader != null)
++            {
++                var top = _touchHeader.GlobalPosition.Y - GlobalPosition.Y;
++                if (position.Y >= top && position.Y < top + _touchHeader.Height)
++                    return DragMode.Move;
++            }
++            return GetDragModeFor(position);
++        }
++
++        internal bool IsTouchDragTarget(Vector2 relativePosition) => PointerDragMode(relativePosition) != DragMode.None;
++
++        protected override Vector2 ArrangeOverride(Vector2 finalSize)
++        {
++            // WindowRoot measures children in the safe area, excluding cutouts and system bars.
++            if (_touchHeader != null && PreviousMeasure is { } available)
++                finalSize = Vector2.Min(finalSize, available);
++
++            return base.ArrangeOverride(finalSize);
++        }
++
++        protected override void ArrangeCore(UIBox2 finalRect)
++        {
++            base.ArrangeCore(finalRect);
++            if (_touchHeader != null && PreviousMeasure is { } available)
++                SetTouchPosition(Position, available);
++        }
++
++        private void SetTouchPosition(Vector2 position, Vector2 available)
++        {
++            // A player can park a dialog at the bottom, but its entire title bar must stay reachable.
++            var limit = available - Size;
++            if (_touchHeader != null)
++                limit.Y = MathF.Max(0, available.Y - MathF.Max(TouchButtonSize, _touchHeader.Height));
++            position = Vector2.Clamp(position, Vector2.Min(limit, Vector2.Zero), Vector2.Max(limit, Vector2.Zero));
++            if (position != Position)
++                LayoutContainer.SetPosition(this, position);
++        }
++
+         protected internal override void KeyBindDown(GUIBoundKeyEventArgs args)
+         {
+             base.KeyBindDown(args);
+@@ -64,7 +151,7 @@ namespace Robust.Client.UserInterface.CustomControls
+                 return;
+             }
+ 
+-            CurrentDrag = GetDragModeFor(args.RelativePosition);
++            CurrentDrag = PointerDragMode(args.RelativePosition);
+ 
+             if (CurrentDrag != DragMode.None)
+             {
+@@ -102,6 +189,12 @@ namespace Robust.Client.UserInterface.CustomControls
+ 
+             if (CurrentDrag == DragMode.Move)
+             {
++                if (OperatingSystem.IsAndroid() && Parent == UserInterfaceManager.WindowRoot)
++                {
++                    SetTouchPosition(args.GlobalPosition - DragOffsetTopLeft, Parent.Size);
++                    return;
++                }
++
+                 var globalPos = args.GlobalPosition;
+                 globalPos = Vector2.Clamp(globalPos, Vector2.Zero, Parent.Size);
+                 LayoutContainer.SetPosition(this, globalPos - DragOffsetTopLeft);
+@@ -116,7 +209,7 @@ namespace Robust.Client.UserInterface.CustomControls
+             if (CurrentDrag == DragMode.None)
+             {
+                 var cursor = CursorShape.Arrow;
+-                var previewDragMode = GetDragModeFor(args.RelativePosition);
++                var previewDragMode = PointerDragMode(args.RelativePosition);
+                 previewDragMode &= ~DragMode.Move;
+ 
+                 switch (previewDragMode)
+@@ -174,6 +267,14 @@ namespace Robust.Client.UserInterface.CustomControls
+                     right = Math.Max(args.GlobalPosition.X + DragOffsetBottomRight.X, Math.Max(left, left + MinSize.X));
+                 }
+ 
++                if (_touchHeader != null)
++                {
++                    left = Math.Clamp(left, 0, Parent.Width);
++                    right = Math.Clamp(right, left, Parent.Width);
++                    if ((CurrentDrag & DragMode.Bottom) != 0)
++                        bottom = MathF.Max(top, MathF.Min(Parent.Height, bottom));
++                }
++
+                 var rect = new UIBox2(left, top, right, bottom);
+                 LayoutContainer.SetPosition(this, rect.TopLeft);
+                 SetSize = rect.Size;
 diff --git a/Robust.Client/UserInterface/CustomControls/DefaultWindow.xaml.cs b/Robust.Client/UserInterface/CustomControls/DefaultWindow.xaml.cs
-index 5be710c..b09d7bd 100644
+index 5be710c..41de673 100644
 --- a/Robust.Client/UserInterface/CustomControls/DefaultWindow.xaml.cs
 +++ b/Robust.Client/UserInterface/CustomControls/DefaultWindow.xaml.cs
 @@ -58,7 +58,7 @@ namespace Robust.Client.UserInterface.CustomControls
@@ -5063,21 +5204,7 @@ index 5be710c..b09d7bd 100644
          protected virtual Vector2 ContentsMinimumSize => new Vector2(50, 50);
  
          protected override Vector2 MeasureOverride(Vector2 availableSize)
-@@ -129,6 +129,13 @@ namespace Robust.Client.UserInterface.CustomControls
-         {
-             base.EnteredTree();
- 
-+            // On a phone the stock 16px cross is nearly impossible to hit with a finger.
-+            if (OperatingSystem.IsAndroid())
-+            {
-+                CloseButton.Scale = new Vector2(2f, 2f);
-+                CloseButton.MinSize = new Vector2(40f, 40f);
-+            }
-+
-             CloseButton.OnPressed += CloseButtonPressed;
-         }
- 
-@@ -201,7 +208,7 @@ namespace Robust.Client.UserInterface.CustomControls
+@@ -201,7 +201,7 @@ namespace Robust.Client.UserInterface.CustomControls
                  }
              }
  
@@ -5087,38 +5214,32 @@ index 5be710c..b09d7bd 100644
                  mode = DragMode.Move;
              }
 diff --git a/Robust.Client/UserInterface/IUserInterfaceManagerInternal.cs b/Robust.Client/UserInterface/IUserInterfaceManagerInternal.cs
-index 29c54bc..8d720ce 100644
+index 29c54bc..c16c5b9 100644
 --- a/Robust.Client/UserInterface/IUserInterfaceManagerInternal.cs
 +++ b/Robust.Client/UserInterface/IUserInterfaceManagerInternal.cs
-@@ -30,6 +30,22 @@ namespace Robust.Client.UserInterface
+@@ -30,6 +30,11 @@ namespace Robust.Client.UserInterface
  
          void MouseWheel(MouseWheelEventArgs args);
  
-+        /// <returns>True if the mobile pad claimed the finger.</returns>
-+        bool TouchFinger(TouchFingerEventArgs args);
++        /// <returns>False for world and inventory gestures that need mouse bindings.</returns>
++        bool TouchFinger(TouchFingerEventArgs args, bool allowPointer);
 +
-+        /// <summary>
-+        /// Dispatches a touch click straight to the control under the finger. Touch input
-+        /// never produces a mouse press, so the engine's key binding path would send it to
-+        /// a stale focused control; this targets the control the finger is actually on.
-+        /// </summary>
-+        /// <returns>True if a control was under the finger and got the click.</returns>
-+        bool InjectTouchClick(ScreenCoordinates pointerLocation, bool down);
-+
-+        /// <summary>
-+        /// Moves a finger that is on a HUD control or popup, so lists under it scroll.
-+        /// </summary>
-+        void InjectTouchMove(ScreenCoordinates pointerLocation);
++        void CancelTouches();
 +
          void TextEntered(TextEnteredEventArgs textEnteredEvent);
  
          void TextEditing(TextEditingEventArgs textEvent);
+@@ -66,4 +71,3 @@ namespace Robust.Client.UserInterface
+             UIBox2i? scissorBox, Matrix3x2 coordinateTransform);
+     }
+ }
+-
 diff --git a/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs b/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs
 new file mode 100644
-index 0000000..1637c87
+index 0000000..32ac243
 --- /dev/null
 +++ b/Robust.Client/UserInterface/Mobile/MobileControlsOverlay.cs
-@@ -0,0 +1,1779 @@
+@@ -0,0 +1,1727 @@
 +using System;
 +using System.Collections.Generic;
 +using System.Globalization;
@@ -5130,13 +5251,11 @@ index 0000000..1637c87
 +using Robust.Client.State;
 +using Robust.Client.UserInterface;
 +using Robust.Client.UserInterface.Controls;
-+using Robust.Client.UserInterface.CustomControls;
 +using Robust.Shared;
 +using Robust.Shared.Configuration;
 +using Robust.Shared.GameObjects;
 +using Robust.Shared.Input;
 +using Robust.Shared.IoC;
-+using Robust.Shared.Map;
 +using Robust.Shared.Maths;
 +using Robust.Shared.Timing;
 +
@@ -5824,9 +5943,11 @@ index 0000000..1637c87
 +        ApplyVisibility();
 +    }
 +
-+    private void ReleaseTouches()
++    internal void ReleaseTouches()
 +    {
 +        _claimedTouches.Clear();
++        _examButton.ResetToggle();
++        _pullButton.ResetToggle();
 +        _thumbstick.ReleaseStick();
 +        _aimStick.ReleaseStick();
 +        foreach (var button in _allButtons)
@@ -6103,79 +6224,27 @@ index 0000000..1637c87
 +        InvalidateArrange();
 +    }
 +
-+    private bool TouchHitsWindow(ScreenCoordinates coordinates)
-+    {
-+        // Same rule as GameController.TouchHitsWindow: the static storage window lives
-+        // in the hotbar widget, not under WindowRoot, and it must reach the mouse path
-+        // instead of being claimed by a pad button that happens to sit under it.
-+        var control = UserInterfaceManager.MouseGetControl(coordinates);
-+        for (; control != null; control = control.Parent)
-+        {
-+            if (control == UserInterfaceManager.WindowRoot || control is BaseWindow)
-+                return true;
-+        }
-+
-+        return false;
-+    }
-+
-+    public bool HandleTouch(TouchFingerEventArgs args)
++    internal bool HandleTouch(TouchFingerEventArgs args, Control? hit)
 +    {
 +        switch (args.Action)
 +        {
 +            case TouchFingerAction.Down:
 +            {
-+                // Only a new touch needs hit testing. A captured finger can end over a window.
-+                if (!VisibleInTree || _modalOverlay.Visible || IsEditMode || TouchHitsWindow(args.Coordinates))
++                if (!VisibleInTree || _modalOverlay.Visible || IsEditMode ||
++                    hit is not (PojavActionButton or VirtualThumbstick))
 +                    return false;
 +
-+                for (int i = _allButtons.Count - 1; i >= 0; i--)
-+                {
-+                    var btn = _allButtons[i];
-+                    var btnPos = args.Coordinates.Position / btn.UIScale - btn.GlobalPosition;
-+                    if (btn.VisibleInTree && btn.HasPoint(btnPos))
-+                    {
-+                        if (_claimedTouches.ContainsValue(btn))
-+                            return true;
-+                        _claimedTouches[args.FingerId] = btn;
-+                        btn.OnTouchDown(args.FingerId);
-+                        return true;
-+                    }
-+                }
-+
-+                var stickPos = args.Coordinates.Position / _thumbstick.UIScale - _thumbstick.GlobalPosition;
-+                if (_thumbstick.VisibleInTree && _thumbstick.HasPoint(stickPos))
-+                {
-+                    if (_claimedTouches.ContainsValue(_thumbstick))
-+                        return true;
-+                    _claimedTouches[args.FingerId] = _thumbstick;
-+                    _thumbstick.OnTouchDown(args.FingerId, stickPos);
++                // Use the topmost hit, never a button behind a window or popup.
++                if (_claimedTouches.ContainsValue(hit))
 +                    return true;
-+                }
 +
-+                var aimPos = args.Coordinates.Position / _aimStick.UIScale - _aimStick.GlobalPosition;
-+                if (_aimStick.VisibleInTree && _aimStick.HasPoint(aimPos))
-+                {
-+                    if (_claimedTouches.ContainsValue(_aimStick))
-+                        return true;
-+                    _claimedTouches[args.FingerId] = _aimStick;
-+                    _aimStick.OnTouchDown(args.FingerId, aimPos);
-+                    return true;
-+                }
-+
-+                foreach (var btn in _topButtons)
-+                {
-+                    var btnPos = args.Coordinates.Position / btn.UIScale - btn.GlobalPosition;
-+                    if (btn.VisibleInTree && btn.HasPoint(btnPos))
-+                    {
-+                        if (_claimedTouches.ContainsValue(btn))
-+                            return true;
-+                        _claimedTouches[args.FingerId] = btn;
-+                        btn.OnTouchDown(args.FingerId);
-+                        return true;
-+                    }
-+                }
-+
-+                return false;
++                _claimedTouches[args.FingerId] = hit;
++                if (hit is PojavActionButton button)
++                    button.OnTouchDown(args.FingerId);
++                else
++                    ((VirtualThumbstick) hit).OnTouchDown(args.FingerId,
++                        (args.Coordinates.Position - hit.GlobalPixelPosition) / hit.UIScale);
++                return true;
 +            }
 +
 +            case TouchFingerAction.Motion:
@@ -6184,7 +6253,7 @@ index 0000000..1637c87
 +                {
 +                    if (target is VirtualThumbstick stick)
 +                    {
-+                        var stickPos = args.Coordinates.Position / stick.UIScale - stick.GlobalPosition;
++                        var stickPos = (args.Coordinates.Position - stick.GlobalPixelPosition) / stick.UIScale;
 +                        stick.OnTouchMove(args.FingerId, stickPos);
 +                    }
 +                    return true;
@@ -8108,32 +8177,30 @@ index 7257588..f6cab0f 100644
  
          Stylesheet = new Stylesheet(new StyleRule[]
 diff --git a/Robust.Client/UserInterface/UserInterfaceManager.Input.cs b/Robust.Client/UserInterface/UserInterfaceManager.Input.cs
-index 274aa2a..d22215f 100644
+index 274aa2a..6d2cfaf 100644
 --- a/Robust.Client/UserInterface/UserInterfaceManager.Input.cs
 +++ b/Robust.Client/UserInterface/UserInterfaceManager.Input.cs
-@@ -46,6 +46,29 @@ internal partial class UserInterfaceManager
+@@ -46,6 +46,27 @@ internal partial class UserInterfaceManager
      private const float TooltipDelay = 0.25f;
      private readonly Dictionary<BoundKeyFunction, Control> _focusedControls = new();
  
-+    private Control? _activeScrollTarget;
-+    private Control? _touchDownTarget;
-+    private Vector2 _touchDownPos;
++    private long? _touchFinger;
++    private Control? _touchControl;
++    private Control? _touchScroll;
++    private ScreenCoordinates _touchStart;
 +    private Vector2 _touchLastPos;
-+    private bool _isTouchScrolling;
-+    private const float TouchScrollThreshold = 10f;
++    private bool _touchMoved;
++    private bool _touchUseDown;
++    private const float TapSlop = 8f;
 +
 +    private static Control? FindScrollable(Control? control)
 +    {
-+        if (control is ScrollBar or Slider)
-+            return null;
-+
-+        while (control != null)
++        for (; control != null; control = control.Parent)
 +        {
-+            if (control is ScrollContainer sc && (sc.VScrollEnabled || sc.HScrollEnabled))
-+                return sc;
-+            if (control is ItemList or OutputPanel)
++            if (control is ScrollBar or Slider or BaseWindow)
++                break;
++            if (control is ItemList or OutputPanel or ScrollContainer { CanScroll: true })
 +                return control;
-+            control = control.Parent;
 +        }
 +        return null;
 +    }
@@ -8141,357 +8208,321 @@ index 274aa2a..d22215f 100644
      private WindowRoot? _focusedRoot;
  
      private static (Control control, Vector2 rel)? MouseFindControlAtPos(Control control, Vector2 position)
-@@ -103,6 +126,16 @@ internal partial class UserInterfaceManager
-             return;
-         }
- 
-+        if (OperatingSystem.IsAndroid() && args.Function == EngineKeyFunctions.UIClick)
-+        {
-+            _touchDownPos = args.PointerLocation.Position;
-+            _touchLastPos = args.PointerLocation.Position;
-+            _touchDragLastPos = args.PointerLocation.Position;
-+            _isTouchScrolling = false;
-+            _touchDownTarget = control;
-+            _activeScrollTarget = FindScrollable(control);
-+        }
-+
-         var guiArgs = new GUIBoundKeyEventArgs(args.Function, args.State, args.PointerLocation, args.CanFocus,
-             args.PointerLocation.Position / control.UIScale - control.GlobalPosition,
-             args.PointerLocation.Position - control.GlobalPixelPosition);
-@@ -121,6 +154,21 @@ internal partial class UserInterfaceManager
- 
-     public void KeyBindUp(BoundKeyEventArgs args)
-     {
-+        if (OperatingSystem.IsAndroid() && args.Function == EngineKeyFunctions.UIClick)
-+        {
-+            var wasScrolling = _isTouchScrolling;
-+            _activeScrollTarget = null;
-+            _touchDownTarget = null;
-+            _isTouchScrolling = false;
-+
-+            if (wasScrolling)
-+            {
-+                _focusedControls.Remove(args.Function);
-+                args.Handle();
-+                return;
-+            }
-+        }
-+
-         // Only raise keybind-up for the control on which we previously raised keybind-down
-         if (!_focusedControls.Remove(args.Function, out var control) || !control.VisibleInTree)
-             return;
-@@ -137,9 +185,73 @@ internal partial class UserInterfaceManager
-         args.Handle();
-     }
- 
-+    /// <summary>
-+    /// Shared by the mouse path (windows) and the direct touch path (HUD, popups):
-+    /// a finger that moves far enough scrolls the list under it and stops being a click.
-+    /// </summary>
-+    private bool ProcessTouchScroll(Vector2 curPos)
-+    {
-+        if (!OperatingSystem.IsAndroid() || _activeScrollTarget == null || !_activeScrollTarget.VisibleInTree)
-+            return false;
-+
-+        var totalDelta = curPos - _touchDownPos;
-+        var stepDelta = (curPos - _touchLastPos) / _activeScrollTarget.UIScale;
-+        _touchLastPos = curPos;
-+
-+        if (!_isTouchScrolling &&
-+            (MathF.Abs(totalDelta.Y) > TouchScrollThreshold || MathF.Abs(totalDelta.X) > TouchScrollThreshold))
-+        {
-+            _isTouchScrolling = true;
-+
-+            if (_touchDownTarget != null && _touchDownTarget != _activeScrollTarget)
-+            {
-+                if (ControlFocused == _touchDownTarget)
-+                {
-+                    ControlFocused = null;
-+                }
-+
-+                if (_focusedControls.TryGetValue(EngineKeyFunctions.UIClick, out var focused) && focused == _touchDownTarget)
-+                {
-+                    _focusedControls[EngineKeyFunctions.UIClick] = _activeScrollTarget;
-+                }
-+            }
-+        }
-+
-+        if (!_isTouchScrolling)
-+            return false;
-+
-+        if (_activeScrollTarget is ScrollContainer sc)
-+        {
-+            if (sc.VScrollEnabled)
-+            {
-+                sc.VScroll -= stepDelta.Y;
-+                sc.VScrollTarget = sc.VScroll;
-+            }
-+            if (sc.HScrollEnabled)
-+            {
-+                sc.HScroll -= stepDelta.X;
-+                sc.HScrollTarget = sc.HScroll;
-+            }
-+        }
-+        else if (_activeScrollTarget is ItemList list)
-+        {
-+            list.ScrollByDelta(stepDelta.Y);
-+        }
-+        else if (_activeScrollTarget is OutputPanel panel)
-+        {
-+            panel.ScrollByDelta(stepDelta.Y);
-+        }
-+
-+        return true;
-+    }
-+
+@@ -140,26 +161,28 @@ internal partial class UserInterfaceManager
      public void MouseMove(MouseMoveEventArgs mouseMoveEventArgs)
      {
          _resetTooltipTimer();
+-        // Update which control is considered hovered.
+-        var newHovered = MouseGetControl(mouseMoveEventArgs.Position);
+-        SetHovered(newHovered);
+ 
+-        var target = ControlFocused ?? CurrentlyHovered;
+-        if (target != null)
+-        {
+-            var pos = mouseMoveEventArgs.Position.Position;
+-            var guiArgs = new GUIMouseMoveEventArgs(mouseMoveEventArgs.Relative / target.UIScale,
+-                target,
+-                pos / target.UIScale, mouseMoveEventArgs.Position,
+-                pos / target.UIScale - target.GlobalPosition,
+-                pos - target.GlobalPixelPosition);
++        if (_touchFinger != null)
++            return;
+ 
+-            _doMouseGuiInput(target, guiArgs, (c, ev) => c.MouseMove(ev));
+-        }
++        SetHovered(MouseGetControl(mouseMoveEventArgs.Position));
++        if ((ControlFocused ?? CurrentlyHovered) is { } target)
++            DispatchMouseMove(target, mouseMoveEventArgs.Position, mouseMoveEventArgs.Relative);
++    }
 +
-+        if (ProcessTouchScroll(mouseMoveEventArgs.Position.Position))
++    private static void DispatchMouseMove(Control target, ScreenCoordinates pointer, Vector2 delta)
++    {
++        var pos = pointer.Position;
++        var args = new GUIMouseMoveEventArgs(delta / target.UIScale, target, pos / target.UIScale, pointer,
++            pos / target.UIScale - target.GlobalPosition, pos - target.GlobalPixelPosition);
++        _doMouseGuiInput(target, args, (c, ev) => c.MouseMove(ev));
+     }
+ 
+     public void UpdateHovered()
+     {
++        if (_touchFinger != null)
 +            return;
 +
-         // Update which control is considered hovered.
-         var newHovered = MouseGetControl(mouseMoveEventArgs.Position);
-         SetHovered(newHovered);
-@@ -583,4 +695,238 @@ internal partial class UserInterfaceManager
+         var ctrl = MouseGetControl(_inputManager.MouseScreenPosition);
+         SetHovered(ctrl);
+     }
+@@ -362,36 +385,12 @@ internal partial class UserInterfaceManager
+         [NotNullWhen(true)] out (Control control, Vector2i rel)? hitData)
+     {
+         var hit = MouseGetControlAndRel(pointerPosition);
+-        var pos = pointerPosition.Position;
+-
+-        // If we have a modal open and the mouse down was outside it, close said modal.
+-        for (var i = _modalStack.Count - 1; i >= 0; i--)
++        if (HandleModals(pointerPosition, touch: false))
+         {
+-            var top = _modalStack[i];
+-            var offset = pos - top.GlobalPixelPosition;
+-            if (!top.HasPoint(offset / top.UIScale))
+-            {
+-                if (top.MouseFilter != Control.MouseFilterMode.Stop)
+-                {
+-                    if (top is not Popup {CloseOnClick: false})
+-                    {
+-                        RemoveModal(top);
+-                    }
+-                }
+-                else
+-                {
+-                    ControlFocused = top;
+-                    hitData = null;
+-                    return false; // prevent anything besides the top modal control from receiving input
+-                }
+-            }
+-            else
+-            {
+-                break;
+-            }
++            hitData = null;
++            return false;
+         }
+ 
+-
+         if (hit == null)
+         {
+             ReleaseKeyboardFocus();
+@@ -401,20 +400,19 @@ internal partial class UserInterfaceManager
+ 
+         var (control, rel) = hit.Value;
+ 
++        FocusPointer(control);
++        hitData = (control, (Vector2i) rel);
++        return true;
++    }
++
++    private void FocusPointer(Control control)
++    {
+         if (control != KeyboardFocused)
+-        {
+             ReleaseKeyboardFocus();
+-        }
+ 
+         ControlFocused = control;
+-
+-        if (ControlFocused.CanKeyboardFocus && ControlFocused.KeyboardFocusOnClick)
+-        {
+-            ControlFocused.GrabKeyboardFocus();
+-        }
+-
+-        hitData = (control, (Vector2i) rel);
+-        return true;
++        if (control.CanKeyboardFocus && control.KeyboardFocusOnClick)
++            control.GrabKeyboardFocus();
+     }
+ 
+     public void HandleCanFocusUp()
+@@ -583,4 +581,202 @@ internal partial class UserInterfaceManager
  
          return pos - control.GlobalPosition;
      }
 +
-+    public bool TouchFinger(TouchFingerEventArgs args)
++    public bool TouchFinger(TouchFingerEventArgs args, bool allowPointer)
 +    {
-+        if (MobileOverlay != null && MobileOverlay.VisibleInTree)
++        var pointer = args.Coordinates;
++        if (args.Action == TouchFingerAction.Down)
 +        {
-+            var claimed = MobileOverlay.HandleTouch(args);
-+            return claimed;
-+        }
-+
-+        return false;
-+    }
-+
-+    private Control? _touchClickControl;
-+    private Vector2 _touchClickRelative;
-+    private bool _touchClickUseDispatched;
-+    private Vector2 _touchDragLastPos;
-+
-+    /// <summary>
-+    /// Moves a finger that is on a HUD control or popup. Lists under it scroll, and
-+    /// other controls receive normal mouse-move events while focused, so sliders,
-+    /// scrollbars, the chat resize border and the minimap can be dragged by touch.
-+    /// </summary>
-+    public void InjectTouchMove(ScreenCoordinates pointerLocation)
-+    {
-+        if (ProcessTouchScroll(pointerLocation.Position))
-+            return;
-+
-+        var target = ControlFocused ?? MouseGetControl(pointerLocation);
-+        if (target == null || !target.VisibleInTree)
-+            return;
-+
-+        var pos = pointerLocation.Position;
-+        var relative = pos - _touchDragLastPos;
-+        _touchDragLastPos = pos;
-+
-+        var guiArgs = new GUIMouseMoveEventArgs(
-+            relative / target.UIScale,
-+            target,
-+            pos / target.UIScale,
-+            pointerLocation,
-+            pos / target.UIScale - target.GlobalPosition,
-+            pos - target.GlobalPixelPosition);
-+
-+        _doMouseGuiInput(target, guiArgs, (c, ev) => c.MouseMove(ev));
-+    }
-+
-+    /// <summary>
-+    /// Mirrors the modal-stack handling of <see cref="HandleCanFocusDown"/> for a
-+    /// touch that is dispatched directly to a control. Returns true when a Stop
-+    /// modal claimed the tap and it must not reach the control underneath.
-+    /// </summary>
-+    private bool HandleTouchModals(ScreenCoordinates pointerLocation)
-+    {
-+        for (var i = _modalStack.Count - 1; i >= 0; i--)
-+        {
-+            var top = _modalStack[i];
-+            var offset = pointerLocation.Position - top.GlobalPixelPosition;
-+            if (top.HasPoint(offset / top.UIScale))
-+                break;
-+
-+            if (top.MouseFilter != Control.MouseFilterMode.Stop)
-+            {
-+                if (top is not Popup { CloseOnClick: false })
-+                    RemoveModal(top);
-+            }
-+            else
-+            {
-+                ControlFocused = top;
-+                return true;
-+            }
-+        }
-+
-+        return false;
-+    }
-+
-+    private void DispatchTouchUseUp(Control control, ScreenCoordinates pointerLocation)
-+    {
-+        var relativePixel = pointerLocation.Position - control.GlobalPixelPosition;
-+        var pointer = new ScreenCoordinates((Vector2) control.GlobalPixelPosition + relativePixel,
-+            pointerLocation.Window);
-+        var useArgs = new GUIBoundKeyEventArgs(
-+            EngineKeyFunctions.Use,
-+            BoundKeyState.Up,
-+            pointer,
-+            true,
-+            relativePixel / control.UIScale,
-+            relativePixel);
-+        _doGuiInput(control, useArgs, (c, ev) => c.KeyBindUp(ev));
-+    }
-+
-+    /// <summary>
-+    /// Dispatches a touch press to the control under the finger. Touch does not
-+    /// go through the mouse move path, so the control has to be hit tested here
-+    /// and receives the position relative to itself. BaseButton checks the press
-+    /// against its own global position, so the pointer location must be built
-+    /// from the hit test result, not from the raw screen coordinates.
-+    /// </summary>
-+    public bool InjectTouchClick(ScreenCoordinates pointerLocation, bool down)
-+    {
-+        Control? control;
-+        Vector2 relativePixel;
-+
-+        if (down)
-+        {
-+            if (HandleTouchModals(pointerLocation))
++            var available = allowPointer && _touchFinger == null;
++            if (available && HandleModals(pointer, touch: true))
 +                return true;
 +
-+            var hit = MouseGetControlAndRel(pointerLocation);
-+            if (hit == null || !hit.Value.control.VisibleInTree)
++            var hit = MouseGetControl(pointer);
++            if (_modalStack.Count == 0 && MobileOverlay?.HandleTouch(args, hit) == true)
++                return true;
++            if (!available)
++                return true;
++            if (hit == null)
 +                return false;
 +
-+            // The main viewport covers the whole screen and is the control under
-+            // every tap in the world. Sending it a bare UIClick never reaches the
-+            // game input: attacks and "use item in world" are bound to the mouse
-+            // button, not to UIClick. Return false so GameController turns the
-+            // finger into a real mouse click at that spot instead.
-+            for (var parent = hit.Value.control; parent != null; parent = parent.Parent)
-+            {
-+                if (parent is IViewportControl)
-+                    return false;
-+            }
++            var scroll = FindScrollable(hit);
++            var dragWindow = scroll == null ? FindWindowDragTarget(hit, pointer.Position) : null;
++            if (scroll == null && dragWindow == null && NeedsMouseBindings(hit, pointer.Position))
++                return false;
 +
-+            control = hit.Value.control;
-+            relativePixel = hit.Value.rel;
-+        }
-+        else
-+        {
-+            control = _touchClickControl;
-+            _touchClickControl = null;
++            _touchFinger = args.FingerId;
++            _touchControl = dragWindow ?? hit;
++            _touchStart = pointer;
++            _touchLastPos = pointer.Position;
++            _touchScroll = scroll;
++            _touchMoved = false;
++            _touchUseDown = false;
 +
-+            var wasScrolling = _isTouchScrolling;
-+            _isTouchScrolling = false;
-+            _activeScrollTarget = null;
-+            _touchDownTarget = null;
-+
-+            // While scrolling the finger is not clicking: drop the pending click,
-+            // but release the Use binding that went down with it, otherwise controls
-+            // like the minimap would stay stuck in their drag state.
-+            if (wasScrolling)
-+            {
-+                if (control != null && _touchClickUseDispatched && control.VisibleInTree)
-+                    DispatchTouchUseUp(control, pointerLocation);
-+                _touchClickUseDispatched = false;
-+                ControlFocused = null;
-+                return true;
-+            }
-+
-+            relativePixel = control != null
-+                ? pointerLocation.Position - control.GlobalPixelPosition
-+                : _touchClickRelative;
++            // Lists can select on Down. Wait until lift before committing a tap there.
++            if (scroll == null)
++                PressTouch(_touchControl);
++            return true;
 +        }
 +
-+        if (control == null || !control.VisibleInTree)
-+        {
-+            _touchClickUseDispatched = false;
-+            if (!down)
-+                ControlFocused = null;
++        if (MobileOverlay?.HandleTouch(args, null) == true)
++            return true;
++        if (args.FingerId != _touchFinger || _touchControl == null)
 +            return false;
-+        }
 +
-+        if (down)
-+        {
-+            _touchClickControl = control;
-+            _touchClickRelative = relativePixel;
-+            _touchClickUseDispatched = false;
-+
-+            // A tap is a click as far as focus goes. The mouse path does this in
-+            // HandleCanFocusDown; touch dispatch skipped it, so a LineEdit (chat)
-+            // received the UIClick but never keyboard focus: the engine never sent
-+            // TextInputStart and the on-screen keyboard stayed closed.
-+            if (control != KeyboardFocused)
-+                ReleaseKeyboardFocus();
-+
-+            ControlFocused = control;
-+            if (control.CanKeyboardFocus && control.KeyboardFocusOnClick)
-+                control.GrabKeyboardFocus();
-+
-+            // A finger that starts on a list should scroll it, not click it. This is
-+            // the bookkeeping the key binding path does for UIClick before dispatch.
-+            _touchDownPos = pointerLocation.Position;
-+            _touchLastPos = pointerLocation.Position;
-+            _touchDragLastPos = pointerLocation.Position;
-+            _touchDownTarget = control;
-+            _activeScrollTarget = FindScrollable(control);
-+            _isTouchScrolling = false;
-+        }
-+
-+        var pointer = new ScreenCoordinates((Vector2) control.GlobalPixelPosition + relativePixel,
-+            pointerLocation.Window);
-+        var guiArgs = new GUIBoundKeyEventArgs(
-+            EngineKeyFunctions.UIClick,
-+            down ? BoundKeyState.Down : BoundKeyState.Up,
-+            pointer,
-+            true,
-+            relativePixel / control.UIScale,
-+            relativePixel);
-+
-+        if (down)
-+        {
-+            _doGuiInput(control, guiArgs, (c, ev) => c.KeyBindDown(ev));
-+
-+            // A real left click is both UIClick and the world Use binding. A tail of
-+            // HUD controls (health doll, minimap, context-menu entries) listens to Use
-+            // only, so raise it too unless the control already handled the click.
-+            if (!guiArgs.Handled)
-+            {
-+                var useArgs = new GUIBoundKeyEventArgs(
-+                    EngineKeyFunctions.Use,
-+                    BoundKeyState.Down,
-+                    pointer,
-+                    true,
-+                    relativePixel / control.UIScale,
-+                    relativePixel);
-+                _doGuiInput(control, useArgs, (c, ev) => c.KeyBindDown(ev));
-+                _touchClickUseDispatched = true;
-+            }
-+        }
-+        else
-+        {
-+            _doGuiInput(control, guiArgs, (c, ev) => c.KeyBindUp(ev));
-+
-+            if (_touchClickUseDispatched)
-+            {
-+                _touchClickUseDispatched = false;
-+                DispatchTouchUseUp(control, pointerLocation);
-+            }
-+
-+            // Mirror HandleCanFocusUp: a released tap must not leave the keyboard
-+            // dispatch target on the control that was under the finger.
-+            ControlFocused = null;
-+        }
++        if (args.Action != TouchFingerAction.Cancel && _touchControl.VisibleInTree)
++            MoveTouch(_touchControl, pointer);
++        if (args.Action != TouchFingerAction.Motion)
++            EndTouch(pointer, args.Action == TouchFingerAction.Cancel);
 +        return true;
 +    }
 +
++    private static BaseWindow? FindWindowDragTarget(Control? hit, Vector2 position)
++    {
++        for (var c = hit; c != null; c = c.Parent)
++        {
++            if (c is BaseButton or Slider or ScrollBar or LineEdit or TextEdit)
++                return null;
++            if (c is BaseWindow window)
++                return window.IsTouchDragTarget(position / window.UIScale - window.GlobalPosition) ? window : null;
++        }
++        return null;
++    }
++
++    private bool NeedsMouseBindings(Control hit, Vector2 position)
++    {
++        // Storage grids (including the docked bag) need MoveStoredItem and right click.
++        // Standard widgets and window handles must not wait for a long press or a tick.
++        if (hit is BaseButton or Slider or ScrollBar or LineEdit or TextEdit or TabContainer)
++            return false;
++
++        for (var c = hit; c != null; c = c.Parent)
++        {
++            if (c is IViewportControl or BaseWindow || c == WindowRoot)
++                return true;
++        }
++        return false;
++    }
++
++    private void MoveTouch(Control hit, ScreenCoordinates pointer)
++    {
++        var pos = pointer.Position;
++        if (pos == _touchLastPos)
++            return;
++
++        var slop = (hit is Slider or ScrollBar ? 0f : hit is BaseWindow ? 3f : TapSlop) * hit.UIScale;
++        if (!_touchMoved && Vector2.DistanceSquared(pos, _touchStart.Position) <= slop * slop)
++            return;
++
++        _touchMoved = true;
++        var delta = pos - _touchLastPos;
++        _touchLastPos = pos;
++
++        // ScrollContainer uses UI units; ItemList and OutputPanel use framebuffer pixels.
++        switch (_touchScroll)
++        {
++            case ScrollContainer sc:
++                var step = delta / sc.UIScale;
++                if (sc.VScrollEnabled)
++                    sc.VScroll -= step.Y;
++                if (sc.HScrollEnabled)
++                    sc.HScroll -= step.X;
++                break;
++            case ItemList list:
++                list.ScrollByDelta(delta.Y);
++                break;
++            case OutputPanel panel:
++                panel.ScrollByDelta(delta.Y);
++                break;
++            case null when ControlFocused is { VisibleInTree: true } target:
++                DispatchMouseMove(target, pointer, delta);
++                break;
++        }
++    }
++
++    private bool HandleModals(ScreenCoordinates pointer, bool touch)
++    {
++        var dismissed = false;
++        for (var i = _modalStack.Count - 1; i >= 0; i--)
++        {
++            var top = _modalStack[i];
++            if (top.HasPoint((pointer.Position - top.GlobalPixelPosition) / top.UIScale))
++                break;
++
++            if (top.MouseFilter == Control.MouseFilterMode.Stop)
++            {
++                if (!touch)
++                    ControlFocused = top;
++                return true;
++            }
++
++            if (top is not Popup { CloseOnClick: false })
++            {
++                RemoveModal(top);
++                dismissed = true;
++            }
++        }
++
++        // A tap dismissing a popup must not also fire the weapon or button behind it.
++        return touch && dismissed;
++    }
++
++    private void PressTouch(Control control)
++    {
++        FocusPointer(control);
++        SetHovered(control);
++        var click = TouchKey(control, _touchStart, EngineKeyFunctions.UIClick, BoundKeyState.Down);
++        _doGuiInput(control, click, (c, e) => c.KeyBindDown(e));
++
++        // Some HUD controls, including the minimap, only listen for Use.
++        if (!click.Handled && control.VisibleInTree)
++        {
++            _touchUseDown = true;
++            var use = TouchKey(control, _touchStart, EngineKeyFunctions.Use, BoundKeyState.Down);
++            _doGuiInput(control, use, (c, e) => c.KeyBindDown(e));
++        }
++    }
++
++    private static GUIBoundKeyEventArgs TouchKey(Control control, ScreenCoordinates pointer,
++        BoundKeyFunction function, BoundKeyState state)
++    {
++        var relative = pointer.Position - control.GlobalPixelPosition;
++        return new GUIBoundKeyEventArgs(function, state, pointer, true, relative / control.UIScale, relative);
++    }
++
++    private void EndTouch(ScreenCoordinates pointer, bool cancel)
++    {
++        var control = _touchControl;
++        _touchControl = null;
++        _touchFinger = null;
++        var deferred = _touchScroll != null;
++        _touchScroll = null;
++
++        if (control == null || !control.VisibleInTree || (deferred && (cancel || _touchMoved)))
++            return;
++
++        if (deferred)
++            PressTouch(control);
++        if (cancel)
++            ControlFocused = null; // Clear a pending button press before releasing slider/drag captures.
++        if (!_touchMoved)
++            pointer = _touchStart;
++
++        if (control.VisibleInTree)
++        {
++            var click = TouchKey(control, pointer, EngineKeyFunctions.UIClick, BoundKeyState.Up);
++            _doGuiInput(control, click, (c, e) => c.KeyBindUp(e));
++        }
++        if (_touchUseDown && control.VisibleInTree)
++        {
++            var use = TouchKey(control, pointer, EngineKeyFunctions.Use, BoundKeyState.Up);
++            _doGuiInput(control, use, (c, e) => c.KeyBindUp(e));
++        }
++        ControlFocused = null;
++    }
++
++    public void CancelTouches()
++    {
++        EndTouch(_touchStart, true);
++        MobileOverlay?.ReleaseTouches();
++    }
  }
 diff --git a/Robust.Client/UserInterface/UserInterfaceManager.Layout.cs b/Robust.Client/UserInterface/UserInterfaceManager.Layout.cs
 index 2a83307..0f8909a 100644

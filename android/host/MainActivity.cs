@@ -780,13 +780,11 @@ namespace Content.Android
 
                 LaunchBuildCVars.Clear();
 
-                // Mobile first defaults: low graphics, particles and parallax off.
-                // 120 fps cap: the ceiling for 120 Hz panels, still a limit so an
-                // uncapped renderer cannot eat the whole frame budget.
-                // Extras from the launcher below can override any of these.
-                LaunchBuildCVars["display.uiScale"] = UIScaleForResolution(Intent?.GetStringExtra("display_resolution"));
+                // Defaults apply to offline launch too. Launcher extras override them below.
+                LaunchBuildCVars["display.uiScale"] = UIScaleForResolution(Intent?.GetStringExtra("display_resolution"),
+                    Intent?.GetIntExtra("interface_size", 100) ?? 100);
                 LaunchBuildCVars["display.vsync"] = "false";
-                LaunchBuildCVars["display.max_fps"] = "120";
+                LaunchBuildCVars["display.max_fps"] = DefaultFps;
                 LaunchBuildCVars["particles.quality"] = "0";
                 LaunchBuildCVars["particles.global_budget"] = "256";
                 LaunchBuildCVars["parallax.enabled"] = "false";
@@ -835,6 +833,7 @@ namespace Content.Android
                 CrashReporter.AppendLauncherLog("Launch",
                     $"uiScale={LaunchBuildCVars.GetValueOrDefault("display.uiScale")} " +
                     $"resolution={Intent?.GetStringExtra("display_resolution") ?? "native"} " +
+                    $"fpsLimit={LaunchBuildCVars.GetValueOrDefault("display.max_fps")} " +
                     $"lightmap={LaunchBuildCVars.GetValueOrDefault("light.mobile_lightmap")} " +
                     $"pad_layout={padLayout}");
             }
@@ -1340,16 +1339,7 @@ namespace Content.Android
                     "--cvar", "thread.parallel_count=4",
                     "--cvar", "light.blur=false",
                     "--cvar", "light.soft_shadows=false",
-                    "--cvar", "light.ambient_occlusion=false",
-                    "--cvar", "light.resolution_scale=0.15",
-                    "--cvar", "light.max_light_count=32",
-                    "--cvar", "light.max_occluder_count=96",
-                    "--cvar", "light.max_shadowcasting_lights=32",
-                    "--cvar", "light.wall_bleed=true",
-                    "--cvar", "parallax.enabled=false",
                     "--cvar", "viewport.scale_render=false",
-                    "--cvar", "display.vsync=false",
-                    "--cvar", "display.max_fps=120",
                     "--cvar", "audio.max_ambient_sources=16",
                     "--cvar", "audio.max_channels=24",
                     "--cvar", "net.logging=false",
@@ -1464,18 +1454,24 @@ namespace Content.Android
     private string _frameMode = MobileSafeArea.DefaultMode;
     private int _frameScale = MobileSafeArea.DefaultScale;
 
-    /// <summary>
-    /// UI scale per render resolution. A smaller render target is stretched to the
-    /// whole screen, so the scale shrinks with it to keep the UI the same physical
-    /// size. Hard-coded on purpose: the resolution is the only setting.
-    /// </summary>
-    private static string UIScaleForResolution(string? resolution) => resolution switch
+    internal const string DefaultFps = "60";
+
+    private string UIScaleForResolution(string? resolution, int percent)
     {
-        "720p" => "1.50",
-        "900p" => "1.75",
-        "1080p" => "2.00",
-        _ => "2.25",
-    };
+        var scale = resolution switch
+        {
+            "720p" => 1.50f,
+            "900p" => 1.75f,
+            "1080p" => 2.00f,
+            _ => 2.25f,
+        };
+
+        // A 720p phone never renders at 1080p, even if a higher preset was saved.
+        var height = MobileSafeArea.ScreenSize(this).Height;
+        if (height > 0)
+            scale = Math.Min(scale, Math.Max(1f, height / 480f));
+        return (scale * Math.Clamp(percent, 80, 120) / 100f).ToString("0.00##", System.Globalization.CultureInfo.InvariantCulture);
+    }
 
     /// <summary>
     /// Render surface height for a display_resolution extra; 0 means native.

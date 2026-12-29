@@ -41,7 +41,9 @@ if strings "$BIN/Robust.Client.dll" | grep -q SystemFontManagerFontconfig; then
 fi
 
 # Managed payload: every assembly the engine needs; native .so files stay in the APK.
-find "$BIN" -maxdepth 1 -name '*.dll' ! -name 'EngineBundle.dll' ! -name 'TerraFX.Interop.Windows.dll' -exec cp -f {} "$STAGE/" \;
+# Keep TerraFX.Interop.Windows.dll: Clyde/WindowReg/GLContextAngle have fields of its types
+# (HWND etc.), and Mono JIT resolves them even though the Windows branches never run on Android.
+find "$BIN" -maxdepth 1 -name '*.dll' ! -name 'EngineBundle.dll' -exec cp -f {} "$STAGE/" \;
 (cd "$ENGINE_DIR/Resources" && jar cfM "$STAGE/resources.zip" $(find . -type f | sed 's#^\./##'))
 
 for f in Robust.Shared.dll Robust.Client.dll resources.zip; do
